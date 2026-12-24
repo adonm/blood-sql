@@ -2288,3 +2288,155 @@ test "w15 attach hidden/default_table, export db_name, window has_parens, descri
     assert parse_sql("WITH t AS (SHOW EXTERNAL RESOURCE TYPES) SELECT * FROM t")?.stmt is .Query(_)
     assert parse_sql("SELECT count(*) FROM ((SHOW ALL EXTERNAL RESOURCES) UNION ALL (SHOW EXTERNAL RESOURCES))")?.stmt is .Query(_)
 }
+
+test "w17 overlay, collate precedence, extended simple case comparisons, list ops, macro param types" {
+    // 1. OVERLAY(s PLACING rep FROM start [FOR len]) and comma syntax
+    let (ao1, eo1) = parse_expr_sql("OVERLAY('abcdef' PLACING 'XX' FROM 3)")?
+    match ao1.exprs[eo1.raw.to_u64()] {
+        .FuncCall { name: "OVERLAY", args, .. } => { assert args.len() == 3 }
+        _ => { assert false }
+    }
+    let (ao2, eo2) = parse_expr_sql("overlay('abcdef' PLACING 'XX' FROM 3 FOR 2)")?
+    match ao2.exprs[eo2.raw.to_u64()] {
+        .FuncCall { name: "OVERLAY", args, .. } => { assert args.len() == 4 }
+        _ => { assert false }
+    }
+    let (ao3, eo3) = parse_expr_sql("overlay('abc' placing 'X' from -1 for cast(null as bigint))")?
+    match ao3.exprs[eo3.raw.to_u64()] {
+        .FuncCall { name: "OVERLAY", args, .. } => { assert args.len() == 4 }
+        _ => { assert false }
+    }
+    let (ao4, eo4) = parse_expr_sql("OVERLAY('abcdef', 'XX', 3, 0)")?
+    match ao4.exprs[eo4.raw.to_u64()] {
+        .FuncCall { name: "OVERLAY", args, .. } => { assert args.len() == 4 }
+        _ => { assert false }
+    }
+    assert (try parse_expr_sql("OVERLAY('abc' PLACING 'X')")).is_err()
+    assert (try parse_expr_sql("OVERLAY('abc' PLACING 'X' FROM 1, 2)")).is_err()
+
+    // 2. COLLATE subscript / cast / dot precedence
+    let err_cs1 = (try parse_sql("SELECT p COLLATE nocase[1:2] FROM words")).err()
+    assert err_cs1 is .Some(e) && e.format().contains("Unexpected expression encountered for collate")
+    let err_cs2 = (try parse_sql("SELECT p COLLATE nocase[1] FROM words")).err()
+    assert err_cs2 is .Some(e) && e.format().contains("Unexpected expression encountered for collate")
+    assert (try parse_sql("SELECT p COLLATE nocase.noaccent[1:2] FROM words")).is_err()
+    assert (try parse_sql("SELECT p COLLATE nocase::VARCHAR FROM words")).is_err()
+    assert (try parse_sql("SELECT p COLLATE nocase.upper() FROM words")).is_err()
+    // Parenthesized COLLATE and COLLATE over subscript/cast/chained COLLATE remain valid
+    assert parse_sql("SELECT (p COLLATE nocase)[1:2], (p COLLATE nocase)[1], (p COLLATE nocase COLLATE noaccent)[v:v] FROM words")?.stmt is .Query(_)
+    assert parse_sql("SELECT p[1:2] COLLATE nocase, (p::VARCHAR COLLATE nocase)[1:2], (p COLLATE nocase)::VARCHAR FROM words")?.stmt is .Query(_)
+
+    // 3. Extended simple CASE with comparison operators and comma lists
+    let (acmp1, ecmp1) = parse_expr_sql("CASE i WHEN < 0 THEN 'negative' WHEN = 0 THEN 'zero' ELSE 'positive' END")?
+    match acmp1.exprs[ecmp1.raw.to_u64()] {
+        .Case { operand: .None, whens, else_expr: .Some(_) } => {
+            assert whens.len() == 2
+            assert acmp1.exprs[whens[0].0.raw.to_u64()] is .Binary { op: .Lt, .. }
+            assert acmp1.exprs[whens[1].0.raw.to_u64()] is .Binary { op: .Eq, .. }
+        }
+        _ => { assert false }
+    }
+    let (acmp2, ecmp2) = parse_expr_sql("CASE i WHEN < 1, > 8 THEN 'outside' WHEN 2, >= 5 THEN 'mixed' ELSE 'other' END")?
+    match acmp2.exprs[ecmp2.raw.to_u64()] {
+        .Case { operand: .None, whens, else_expr: .Some(_) } => {
+            assert whens.len() == 2
+            assert acmp2.exprs[whens[0].0.raw.to_u64()] is .Binary { op: .Or, .. }
+            assert acmp2.exprs[whens[1].0.raw.to_u64()] is .Binary { op: .Or, .. }
+        }
+        _ => { assert false }
+    }
+    assert parse_sql("SELECT CASE i WHEN == 0 THEN 1 WHEN != 1 THEN 2 WHEN <> 2 THEN 3 WHEN <= 4 THEN 4 END FROM t")?.stmt is .Query(_)
+    assert parse_sql("SELECT CASE true WHEN 0 < 1 THEN 'yes' END")?.stmt is .Query(_)
+    assert parse_sql("PREPARE q AS SELECT CASE ? WHEN < 0 THEN 'neg' WHEN > 0 THEN 'pos' ELSE 'zero' END")?.stmt is .Prepare { .. }
+    // Plain simple CASE keeps operand: .Some(...)
+    let (asimp, esimp) = parse_expr_sql("CASE i WHEN 1, 2 THEN 'a' ELSE 'b' END")?
+    assert asimp.exprs[esimp.raw.to_u64()] is .Case { operand: .Some(_), .. }
+    // Reject invalid simple CASE comparison forms
+    assert (try parse_sql("SELECT CASE WHEN < 0 THEN 'negative' END")).is_err()
+    assert (try parse_sql("SELECT CASE 1 WHEN < THEN 'negative' END")).is_err()
+    assert (try parse_sql("SELECT CASE 1 WHEN < 0 OR true THEN 'negative' END")).is_err()
+    assert (try parse_sql("SELECT CASE 1 WHEN < 0 < 1 THEN 'negative' END")).is_err()
+    assert (try parse_sql("SELECT CASE WHEN 0, 1 THEN 'good' END")).is_err()
+    assert (try parse_sql("SELECT CASE 1 WHEN 0,, 1 THEN 'good' END")).is_err()
+    assert (try parse_sql("SELECT CASE 1 WHEN , 1 THEN 'good' END")).is_err()
+
+    // 3b. List/array operators @>, <@, <->, <=>
+    let (alo1, elo1) = parse_expr_sql("a @> b")?
+    assert alo1.exprs[elo1.raw.to_u64()] is .FuncCall { name: "LIST_HAS_ALL", .. }
+    let (alo2, elo2) = parse_expr_sql("a <@ b")?
+    match alo2.exprs[elo2.raw.to_u64()] {
+        .FuncCall { name: "LIST_HAS_ALL", args, .. } => {
+            assert args.len() == 2
+            assert alo2.exprs[args[0].raw.to_u64()] is .ColumnRef { name: "b", .. }
+            assert alo2.exprs[args[1].raw.to_u64()] is .ColumnRef { name: "a", .. }
+        }
+        _ => { assert false }
+    }
+    let (alo3, elo3) = parse_expr_sql("[1.0, 2.0]<->[2.0, 4.0]")?
+    assert alo3.exprs[elo3.raw.to_u64()] is .FuncCall { name: "LIST_DISTANCE", .. }
+    let (alo4, elo4) = parse_expr_sql("[1.0, 2.0] <=> [2.0, 4.0]")?
+    assert alo4.exprs[elo4.raw.to_u64()] is .FuncCall { name: "LIST_COSINE_DISTANCE", .. }
+    let (alo5, elo5) = parse_expr_sql("[0.0, 0.0] <-> [3.0, 4.0] = 5.0")?
+    assert alo5.exprs[elo5.raw.to_u64()] is .Binary { op: .Eq, .. }
+
+    // 4. CREATE MACRO typed params & overloads, DROP MACRO/FUNCTION signatures
+    match parse_sql("CREATE MACRO f(x INT, y VARCHAR) AS x + 1")?.stmt {
+        .CreateMacro { name: "f", params, param_types, overloads, .. } => {
+            assert params.len() == 2 && param_types.len() == 2
+            assert param_types[0] == "INT" && param_types[1] == "VARCHAR"
+            assert overloads.is_empty()
+        }
+        _ => { assert false }
+    }
+    match parse_sql("CREATE TEMP MACRO pt(x INTEGER, y) AS 1, (x VARCHAR, y) AS 2")?.stmt {
+        .CreateMacro { name: "pt", param_types, overloads, temp: true, .. } => {
+            assert param_types.len() == 2 && param_types[0] == "INTEGER" && param_types[1] == ""
+            assert overloads.len() == 1
+            assert overloads[0].param_types.len() == 2 && overloads[0].param_types[0] == "VARCHAR" && overloads[0].param_types[1] == ""
+        }
+        _ => { assert false }
+    }
+    match parse_sql("CREATE MACRO untyped(x, y) AS x + y")?.stmt {
+        .CreateMacro { name: "untyped", param_types, .. } => {
+            assert param_types.is_empty()
+        }
+        _ => { assert false }
+    }
+    match parse_sql("DROP FUNCTION IF EXISTS f(INTEGER, INTEGER)")?.stmt {
+        .DropMacro { name: "f", if_exists: true, param_types, has_signature: true, is_table: false, cascade: false } => {
+            assert param_types.len() == 2 && param_types[0] == "INTEGER" && param_types[1] == "INTEGER"
+        }
+        _ => { assert false }
+    }
+    match parse_sql("DROP MACRO h()")?.stmt {
+        .DropMacro { name: "h", param_types, has_signature: true, .. } => {
+            assert param_types.is_empty()
+        }
+        _ => { assert false }
+    }
+    match parse_sql("DROP MACRO whole")?.stmt {
+        .DropMacro { name: "whole", param_types, has_signature: false, .. } => {
+            assert param_types.is_empty()
+        }
+        _ => { assert false }
+    }
+    match parse_sql("DROP MACRO TABLE IF EXISTS shared(DECIMAL(10,2)) CASCADE")?.stmt {
+        .DropMacro { name: "shared", if_exists: true, param_types, has_signature: true, is_table: true, cascade: true } => {
+            assert param_types.len() == 1 && param_types[0] == "DECIMAL(10,2)"
+        }
+        _ => { assert false }
+    }
+    match parse_sql("DROP MACRO anyt(ANY)")?.stmt {
+        .DropMacro { name: "anyt", param_types, has_signature: true, .. } => {
+            assert param_types.len() == 1 && param_types[0] == "ANY"
+        }
+        _ => { assert false }
+    }
+    match parse_sql("DROP MACRO anyt(\"any\")")?.stmt {
+        .DropMacro { name: "anyt", param_types, has_signature: true, .. } => {
+            assert param_types.len() == 1 && param_types[0] == "\"any\""
+        }
+        _ => { assert false }
+    }
+    assert (try parse_sql("DROP TABLE wrong_entry(INTEGER)")).is_err()
+}

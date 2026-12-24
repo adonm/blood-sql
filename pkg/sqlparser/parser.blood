@@ -594,6 +594,74 @@ priv fn parse_extension_repo_name(mut p: Parser) -> str fails { ParseError } {
     name
 }
 
+priv fn parse_macro_param_type(mut p: Parser) -> str fails { ParseError } {
+    if p_peek(p).kind == .QuotedIdent && to_upper_ascii(p_peek(p).text) == "ANY" && p_peek_at(p, 1).kind != .Dot {
+        let raw_txt = p_peek(p).text.clone()
+        let parsed = parse_type_name(mut p)?
+        let suffix: view str = if parsed.len() >= raw_txt.len() { parsed[raw_txt.len()..] } else { "" }
+        return "\"${raw_txt}\"${suffix}"
+    }
+    if p_peek(p).kind == .Ident && to_upper_ascii(p_peek(p).text) == "ANY" && p_peek_at(p, 1).kind != .Dot {
+        let _ = p_advance(mut p)
+        return "ANY"
+    }
+    parse_type_name(mut p)?
+}
+
+priv fn parse_macro_arm(mut p: Parser) -> (Vec<(str, str)>, Vec<str>, bool, str) fails { ParseError } {
+    p_expect_kind(mut p, .LParen, "'('")?
+    let params: Vec<(str, str)> = []
+    let param_types: Vec<str> = []
+    let has_any_type = false
+    if p_peek(p).kind != .RParen {
+        loop {
+            if p_peek(p).kind == .RParen { break }
+            let pname = p_expect_ident(mut p)?
+            let pty = ""
+            if p_peek(p).kind != .Comma && p_peek(p).kind != .RParen
+                && p_peek(p).kind != .ColonEq && p_peek(p).kind != .Eq && !p_is_kw(p, "DEFAULT")
+            {
+                pty = parse_macro_param_type(mut p)?
+                has_any_type = true
+                if pty.contains("\"\" ") || pty.contains("\"\"\t") || pty.contains("(\"\"") || pty.contains(", \"\"") {
+                    params.push(("__EMPTY_PARAM_TYPE__", pty.clone()))
+                }
+            }
+            let def_sql = ""
+            if p_eat_kind(mut p, .ColonEq) || p_eat_kind(mut p, .Eq) || p_eat_kw(mut p, "DEFAULT") {
+                let d_start = p_peek(p).offset
+                let _ = parse_expr(mut p)?
+                let d_end = p_peek(p).offset
+                def_sql = p_slice_src(p, d_start, d_end)
+            }
+            params.push((move pname, move def_sql))
+            param_types.push(move pty)
+            if !p_eat_kind(mut p, .Comma) { break }
+        }
+    }
+    p_expect_kind(mut p, .RParen, "')'")?
+    if p_eat_kw(mut p, "RETURNS") {
+        let _ = parse_type_name(mut p)?
+    }
+    p_expect_kw(mut p, "AS")?
+    let is_table = false
+    let body_sql = ""
+    if p_eat_kw(mut p, "TABLE") {
+        is_table = true
+        let b_start = p_peek(p).offset
+        let _ = parse_query(mut p)?
+        let b_end = p_peek(p).offset
+        body_sql = p_slice_src(p, b_start, b_end)
+    } else {
+        let b_start = p_peek(p).offset
+        let _ = parse_expr(mut p)?
+        let b_end = p_peek(p).offset
+        body_sql = p_slice_src(p, b_start, b_end)
+    }
+    let out_types: Vec<str> = if has_any_type { move param_types } else { [] }
+    (move params, move out_types, is_table, move body_sql)
+}
+
 priv fn parse_create_object_name(mut p: Parser) -> str fails { ParseError } {
     if p_peek(p).kind == .StringLit {
         return p_advance(mut p).text
@@ -1550,8 +1618,21 @@ priv fn peek_bitwise_concat_op(p: Parser) -> Option<(u8, BinaryOp, str, u64)> {
     if t0.kind == .ShiftLeft && t1.kind == .Eq && t0.offset + 2 == t1.offset {
         return .Some((4u8, .ShiftLeft, "<<=", 2))
     }
-    // Custom `@@@` or binary `@`
+    // DuckDB list/array distance `<->`, cosine distance `<=>`, and containment `@>` / `<@`
+    if t0.kind == .Lt && t1.kind == .JsonArrow && t0.offset + 1 == t1.offset {
+        return .Some((5u8, .BitOr, "LIST_DISTANCE", 2))
+    }
+    if t0.kind == .Le && t1.kind == .Gt && t0.offset + 2 == t1.offset {
+        return .Some((5u8, .BitOr, "LIST_COSINE_DISTANCE", 2))
+    }
+    if t0.kind == .Lt && t1.kind == .At && t0.offset + 1 == t1.offset {
+        return .Some((4u8, .BitOr, "__CONTAINED_BY__", 2))
+    }
+    // Custom `@>`, `@@@`, or binary `@`
     if t0.kind == .At {
+        if t1.kind == .Gt && t0.offset + 1 == t1.offset {
+            return .Some((4u8, .BitOr, "LIST_HAS_ALL", 2))
+        }
         let t2 = p_peek_at(p, 2)
         if t1.kind == .At && t2.kind == .At && t0.offset + 1 == t1.offset && t1.offset + 1 == t2.offset {
             return .Some((1u8, .BitOr, "@@@", 3))
@@ -1645,6 +1726,13 @@ priv fn parse_bitwise_concat_tail(mut p: Parser, first: ExprId) -> ExprId fails 
             let l = (try vals.pop()).ok() ?? ExprId { raw: 0u32 }
             if top.2.is_empty() {
                 vals.push(p.arena.add_expr(.Binary { op: top.1, left: l, right: r }))
+            } else if top.2 == "__CONTAINED_BY__" {
+                vals.push(p.arena.add_expr(.FuncCall {
+                    name: "LIST_HAS_ALL"
+                    args: [r, l]
+                    distinct: false
+                    star_arg: false
+                }))
             } else {
                 vals.push(p.arena.add_expr(.FuncCall {
                     name: top.2
@@ -1670,6 +1758,13 @@ priv fn parse_bitwise_concat_tail(mut p: Parser, first: ExprId) -> ExprId fails 
         let l = (try vals.pop()).ok() ?? ExprId { raw: 0u32 }
         if top.2.is_empty() {
             vals.push(p.arena.add_expr(.Binary { op: top.1, left: l, right: r }))
+        } else if top.2 == "__CONTAINED_BY__" {
+            vals.push(p.arena.add_expr(.FuncCall {
+                name: "LIST_HAS_ALL"
+                args: [r, l]
+                distinct: false
+                star_arg: false
+            }))
         } else {
             vals.push(p.arena.add_expr(.FuncCall {
                 name: top.2
@@ -2001,21 +2096,35 @@ priv fn parse_postfix_tail(mut p: Parser, base_in: ExprId, bare_in: bool) -> Exp
     let base = base_in
     let was_bare_ident = bare_in
     let just_cast = false
+    let just_collate = false
     loop {
         // DuckDB/PostgreSQL `expr::TYPE` cast chains (preserve `s[1::2]` slice step!)
         if p_peek(p).kind == .DoubleColon
             && (p_peek_at(p, 1).kind == .Ident || p_peek_at(p, 1).kind == .QuotedIdent
                 || p_peek_at(p, 1).kind == .Eof || p_peek_at(p, 1).kind == .Semi)
         {
+            if just_collate {
+                fail ParseError {
+                    message: "Parser Error: Unexpected expression encountered for collate"
+                    offset: p_peek(p).offset
+                }
+            }
             let _ = p_advance(mut p) // '::'
             let ty_name = parse_type_name(mut p)?
             base = p.arena.add_expr(.Cast { expr: base, target_type: move ty_name })
             was_bare_ident = false
             just_cast = true
+            just_collate = false
             continue
         }
         // Subscript `expr[idx]` and slice `expr[start:stop[:step]]`
         if p_eat_kind(mut p, .LBracket) {
+            if just_collate {
+                fail ParseError {
+                    message: "Parser Error: Unexpected expression encountered for collate"
+                    offset: p_peek(p).offset
+                }
+            }
             if just_cast {
                 fail ParseError {
                     message: "Subscript/slice cannot be applied directly after a cast operator"
@@ -2097,11 +2206,19 @@ priv fn parse_postfix_tail(mut p: Parser, base_in: ExprId, bare_in: bool) -> Exp
             }
             was_bare_ident = false
             just_cast = false
+            just_collate = false
             continue
         }
         // Dot chain: `t.*`, `expr.method(args...)` (UFCS), `t.col`, `(expr).field`, `a.b.c`
         if p_eat_kind(mut p, .Dot) {
+            if just_collate {
+                fail ParseError {
+                    message: "Parser Error: Unexpected expression encountered for collate"
+                    offset: p_peek(p).offset
+                }
+            }
             just_cast = false
+            just_collate = false
             if p_eat_kind(mut p, .Star) {
                 let (exclude, replace, rename) = parse_star_modifiers(mut p)?
                 let tbl_name: str = match p.arena.exprs[base.raw.to_u64()] {
@@ -2177,6 +2294,7 @@ priv fn parse_postfix_tail(mut p: Parser, base_in: ExprId, bare_in: bool) -> Exp
             base = p.arena.add_expr(.Unary { op: .Factorial, expr: base })
             was_bare_ident = false
             just_cast = false
+            just_collate = false
             continue
         }
         // Optional collation specifier `expr COLLATE NOCASE` (or `COLLATE NOCASE.NOACCENT`)
@@ -2198,6 +2316,7 @@ priv fn parse_postfix_tail(mut p: Parser, base_in: ExprId, bare_in: bool) -> Exp
                 base = p.arena.add_expr(.Collate { expr: base, collation: move cname })
                 was_bare_ident = false
                 just_cast = false
+                just_collate = true
                 continue
             }
         }
@@ -2215,6 +2334,7 @@ priv fn parse_postfix_tail(mut p: Parser, base_in: ExprId, bare_in: bool) -> Exp
             })
             was_bare_ident = false
             just_cast = false
+            just_collate = false
             continue
         }
         // Postfix `EXPORT_STATE` on parenthesized aggregate calls: `(sum(i)) EXPORT_STATE`
@@ -3556,6 +3676,19 @@ priv fn parse_func_call_tail(
                     }
                     break
                 }
+                // SQL standard `OVERLAY(s PLACING rep FROM start [FOR len])`
+                if opt_receiver.is_none() && fn_name == "OVERLAY"
+                    && args.is_empty() && p_eat_kw(mut p, "PLACING")
+                {
+                    args.push(a)
+                    args.push(parse_expr(mut p)?)
+                    p_expect_kw(mut p, "FROM")?
+                    args.push(parse_expr(mut p)?)
+                    if p_eat_kw(mut p, "FOR") {
+                        args.push(parse_expr(mut p)?)
+                    }
+                    break
+                }
                 // SQL standard `TRIM(chars FROM s)`
                 if opt_receiver.is_none() && fn_name == "TRIM" && args.is_empty()
                     && p_eat_kw(mut p, "FROM")
@@ -4540,6 +4673,30 @@ priv fn parse_star_modifiers(mut p: Parser) -> (Vec<str>, Vec<(ExprId, str)>, Ve
     (move exclude, move replace, move rename)
 }
 
+priv fn p_eat_case_cmp_op(mut p: Parser) -> Option<BinaryOp> {
+    let op: Option<BinaryOp> = match p_peek(p).kind {
+        .Eq => .Some(.Eq)
+        .Ne => .Some(.Ne)
+        .Lt => .Some(.Lt)
+        .Le => .Some(.Le)
+        .Gt => .Some(.Gt)
+        .Ge => .Some(.Ge)
+        _ => .None
+    }
+    if op.is_some() {
+        let _ = p_advance(mut p)
+    }
+    op
+}
+
+priv fn parse_case_when_item(mut p: Parser) -> (Option<BinaryOp>, ExprId) fails { ParseError } {
+    if p_eat_case_cmp_op(mut p) is .Some(bop) {
+        let rhs = parse_arith_expr(mut p)?
+        return (.Some(bop), rhs)
+    }
+    (.None, parse_expr(mut p)?)
+}
+
 priv fn parse_case_expr(mut p: Parser) -> ExprId fails { ParseError } {
     let _ = p_advance(mut p) // CASE
     let operand: Option<ExprId> = if !p_is_kw(p, "WHEN") {
@@ -4547,19 +4704,25 @@ priv fn parse_case_expr(mut p: Parser) -> ExprId fails { ParseError } {
     } else {
         .None
     }
-    let whens: Vec<(ExprId, ExprId)> = []
+    let branches: Vec<(Vec<(Option<BinaryOp>, ExprId)>, ExprId)> = []
+    let has_cmp_op = false
     while p_eat_kw(mut p, "WHEN") {
-        let conds: Vec<ExprId> = [parse_expr(mut p)?]
+        let items: Vec<(Option<BinaryOp>, ExprId)> = []
         if operand.is_some() {
+            let first = parse_case_when_item(mut p)?
+            if first.0.is_some() { has_cmp_op = true }
+            items.push(first)
             while p_eat_kind(mut p, .Comma) {
-                conds.push(parse_expr(mut p)?)
+                let nxt = parse_case_when_item(mut p)?
+                if nxt.0.is_some() { has_cmp_op = true }
+                items.push(nxt)
             }
+        } else {
+            items.push((.None, parse_expr(mut p)?))
         }
         p_expect_kw(mut p, "THEN")?
         let val = parse_expr(mut p)?
-        for c in conds {
-            whens.push((c, val))
-        }
+        branches.push((move items, val))
     }
     let else_expr: Option<ExprId> = if p_eat_kw(mut p, "ELSE") {
         .Some(parse_expr(mut p)?)
@@ -4567,6 +4730,28 @@ priv fn parse_case_expr(mut p: Parser) -> ExprId fails { ParseError } {
         .None
     }
     p_expect_kw(mut p, "END")?
+    if has_cmp_op && operand is .Some(op_expr) {
+        let lowered: Vec<(ExprId, ExprId)> = Vec.with_capacity(branches.len())
+        for br in branches {
+            let items = br.0
+            let val = br.1
+            let bop0 = items[0].0 ?? .Eq
+            let pred = p.arena.add_expr(.Binary { op: bop0, left: op_expr, right: items[0].1 })
+            for i in 1..items.len() {
+                let bopi = items[i].0 ?? .Eq
+                let next_p = p.arena.add_expr(.Binary { op: bopi, left: op_expr, right: items[i].1 })
+                pred = p.arena.add_expr(.Binary { op: .Or, left: pred, right: next_p })
+            }
+            lowered.push((pred, val))
+        }
+        return p.arena.add_expr(.Case { operand: .None, whens: move lowered, else_expr })
+    }
+    let whens: Vec<(ExprId, ExprId)> = []
+    for br in branches {
+        for it in br.0 {
+            whens.push((it.1, br.1))
+        }
+    }
     p.arena.add_expr(.Case { operand, whens: move whens, else_expr })
 }
 
@@ -9075,81 +9260,29 @@ priv fn parse_stmt_inner(mut p: Parser) -> Stmt fails { ParseError } {
                 p_expect_kw(mut p, "EXISTS")?
             }
             let mname = parse_create_object_name(mut p)?
-            p_expect_kind(mut p, .LParen, "'('")?
-            let params: Vec<(str, str)> = []
-            if p_peek(p).kind != .RParen {
-                loop {
-                    if p_peek(p).kind == .RParen { break }
-                    let pname = p_expect_ident(mut p)?
-                    if p_peek(p).kind != .Comma && p_peek(p).kind != .RParen
-                        && p_peek(p).kind != .ColonEq && p_peek(p).kind != .Eq && !p_is_kw(p, "DEFAULT")
-                    {
-                        let pty = parse_type_name(mut p)?
-                        if pty.contains("\"\" ") || pty.contains("\"\"\t") || pty.contains("(\"\"") || pty.contains(", \"\"") {
-                            params.push(("__EMPTY_PARAM_TYPE__", pty))
-                        }
-                    }
-                    let def_sql = ""
-                    if p_eat_kind(mut p, .ColonEq) || p_eat_kind(mut p, .Eq) || p_eat_kw(mut p, "DEFAULT") {
-                        let d_start = p_peek(p).offset
-                        let _ = parse_expr(mut p)?
-                        let d_end = p_peek(p).offset
-                        def_sql = p_slice_src(p, d_start, d_end)
-                    }
-                    params.push((move pname, move def_sql))
-                    if !p_eat_kind(mut p, .Comma) { break }
-                }
-            }
-            p_expect_kind(mut p, .RParen, "')'")?
-            if p_eat_kw(mut p, "RETURNS") {
-                let _ = parse_type_name(mut p)?
-            }
-            p_expect_kw(mut p, "AS")?
-            let is_table = false
-            let body_sql = ""
-            if p_eat_kw(mut p, "TABLE") {
-                is_table = true
-                let b_start = p_peek(p).offset
-                let _ = parse_query(mut p)?
-                let b_end = p_peek(p).offset
-                body_sql = p_slice_src(p, b_start, b_end)
-            } else {
-                let b_start = p_peek(p).offset
-                let _ = parse_expr(mut p)?
-                let b_end = p_peek(p).offset
-                body_sql = p_slice_src(p, b_start, b_end)
-            }
+            let (params, param_types, is_table, body_sql) = parse_macro_arm(mut p)?
             // Optional DuckDB macro overloads: `, (a, b) [RETURNS T] AS ...`
+            let overloads: Vec<MacroOverload> = []
             while p_peek(p).kind == .Comma && p_peek_at(p, 1).kind == .LParen {
                 let _ = p_advance(mut p) // ','
-                let _ = p_advance(mut p) // '('
-                if p_peek(p).kind != .RParen {
-                    loop {
-                        if p_peek(p).kind == .RParen { break }
-                        let _ = p_expect_ident(mut p)?
-                        if p_peek(p).kind != .Comma && p_peek(p).kind != .RParen
-                            && p_peek(p).kind != .ColonEq && p_peek(p).kind != .Eq && !p_is_kw(p, "DEFAULT")
-                        {
-                            let _ = parse_type_name(mut p)?
-                        }
-                        if p_eat_kind(mut p, .ColonEq) || p_eat_kind(mut p, .Eq) || p_eat_kw(mut p, "DEFAULT") {
-                            let _ = parse_expr(mut p)?
-                        }
-                        if !p_eat_kind(mut p, .Comma) { break }
-                    }
-                }
-                p_expect_kind(mut p, .RParen, "')'")?
-                if p_eat_kw(mut p, "RETURNS") {
-                    let _ = parse_type_name(mut p)?
-                }
-                p_expect_kw(mut p, "AS")?
-                if p_eat_kw(mut p, "TABLE") {
-                    let _ = parse_query(mut p)?
-                } else {
-                    let _ = parse_expr(mut p)?
-                }
+                let (ov_params, ov_types, ov_is_table, ov_body) = parse_macro_arm(mut p)?
+                overloads.push(MacroOverload {
+                    params: move ov_params
+                    param_types: move ov_types
+                    is_table: ov_is_table
+                    body_sql: move ov_body
+                })
             }
-            return .CreateMacro { name: move mname, or_replace, params: move params, is_table, body_sql }
+            return .CreateMacro {
+                name: move mname
+                or_replace
+                params: move params
+                is_table
+                body_sql
+                param_types: move param_types
+                overloads: move overloads
+                temp: is_temp
+            }
         }
         let is_rec_view = false
         if p_is_kw(p, "RECURSIVE") && (p_is_kw_at(p, 1, "VIEW") || p_is_kw_at(p, 1, "SECURE")) {
@@ -9593,7 +9726,7 @@ priv fn parse_stmt_inner(mut p: Parser) -> Stmt fails { ParseError } {
             return .DropSecret { name, if_exists }
         }
         if p_eat_kw(mut p, "MACRO") || p_eat_kw(mut p, "FUNCTION") {
-            let _ = p_eat_kw(mut p, "TABLE")
+            let is_table = p_eat_kw(mut p, "TABLE")
             let if_exists = false
             if p_eat_kw(mut p, "IF") {
                 p_expect_kw(mut p, "EXISTS")?
@@ -9601,18 +9734,31 @@ priv fn parse_stmt_inner(mut p: Parser) -> Stmt fails { ParseError } {
             }
             let name = parse_multipart_ident(mut p)?
             // Optional parameter type signature: `DROP MACRO f(VARCHAR, INTEGER)` / `DROP FUNCTION g()`
+            let param_types: Vec<str> = []
+            let has_signature = false
             if p_eat_kind(mut p, .LParen) {
+                has_signature = true
                 if p_peek(p).kind != .RParen {
                     loop {
                         if p_peek(p).kind == .RParen { break }
-                        let _ = parse_type_name(mut p)?
+                        param_types.push(parse_macro_param_type(mut p)?)
                         if !p_eat_kind(mut p, .Comma) { break }
                     }
                 }
                 p_expect_kind(mut p, .RParen, "')'")?
             }
-            let _ = p_eat_kw(mut p, "CASCADE") || p_eat_kw(mut p, "RESTRICT")
-            return .DropMacro { name, if_exists }
+            let cascade = p_eat_kw(mut p, "CASCADE")
+            if !cascade {
+                let _ = p_eat_kw(mut p, "RESTRICT")
+            }
+            return .DropMacro {
+                name
+                if_exists
+                param_types: move param_types
+                has_signature
+                is_table
+                cascade
+            }
         }
         if p_eat_kw(mut p, "VIEW") {
             let if_exists = false

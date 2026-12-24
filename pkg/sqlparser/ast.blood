@@ -386,6 +386,15 @@ pub enum Query {
     }
 }
 
+/// One overload arm inside `CREATE MACRO f(...) AS ..., (...) AS ...`.
+@derive(Eq, Show)
+pub struct MacroOverload {
+    pub params: Vec<(str, str)> = []
+    pub param_types: Vec<str> = []
+    pub is_table: bool = false
+    pub body_sql: str = ""
+}
+
 /// Top-level SQL statement.
 @derive(Eq, Show)
 pub enum Stmt {
@@ -424,10 +433,17 @@ pub enum Stmt {
         params: Vec<(str, str)>
         is_table: bool
         body_sql: str
+        param_types: Vec<str> = []
+        overloads: Vec<MacroOverload> = []
+        temp: bool = false
     }
     DropMacro {
         name: str
         if_exists: bool
+        param_types: Vec<str> = []
+        has_signature: bool = false
+        is_table: bool = false
+        cascade: bool = false
     }
     CreateSchema {
         name: str
