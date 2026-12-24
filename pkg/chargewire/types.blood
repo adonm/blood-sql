@@ -1,0 +1,1272 @@
+namespace chargewire
+
+// ============================================================================
+// Standalone Chargewire 1.0 Types, Columnar Data Model & Protocol Payloads
+// Pure Blood, engine-agnostic, zero `unsafe`, zero FFI.
+// ============================================================================
+
+/// Default batch chunk size for splitting large columnar batches (`2048` rows).
+pub const STANDARD_VECTOR_SIZE: u64 = 2048
+
+// ============================================================================
+// Unified Typed Error
+// ============================================================================
+
+/// Closed error set shared across the Arrow IPC wire codec and `SqlBackend` operations.
+@derive(Eq, Show)
+pub enum Error {
+    BadStream { message: str }
+    UnsupportedType { message: str }
+    Sql { message: str, sqlstate: Option<str> }
+    Execution { message: str, sqlstate: Option<str> }
+    UnknownOption { option: str, message: str }
+    InvalidOption { option: str, message: str }
+    NotFound { message: str }
+    Internal { message: str }
+}
+
+pub fn Error.sql(move message: str) -> Error {
+    Error.Sql { message: move message, sqlstate: .None }
+}
+
+pub fn Error.sql_with_state(move message: str, move sqlstate: str) -> Error {
+    Error.Sql { message: move message, sqlstate: .Some(move sqlstate) }
+}
+
+pub fn Error.exec(move message: str) -> Error {
+    Error.Execution { message: move message, sqlstate: .None }
+}
+
+pub fn Error.exec_with_state(move message: str, move sqlstate: str) -> Error {
+    Error.Execution { message: move message, sqlstate: .Some(move sqlstate) }
+}
+
+/// Human-readable error message.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .BadStream { message } => message.clone()
+        .UnsupportedType { message } => message.clone()
+        .Sql { message, .. } => message.clone()
+        .Execution { message, .. } => message.clone()
+        .UnknownOption { message, .. } => message.clone()
+        .InvalidOption { message, .. } => message.clone()
+        .NotFound { message } => message.clone()
+        .Internal { message } => message.clone()
+    }
+}
+
+/// Optional 5-character SQLSTATE code carried by SQL or execution errors.
+pub fn Error.sqlstate(e: Error) -> Option<str> {
+    match e {
+        .Sql { sqlstate, .. } => sqlstate.clone()
+        .Execution { sqlstate, .. } => sqlstate.clone()
+        _ => .None
+    }
+}
+
+/// Chargewire RFC 9457 machine error code corresponding to `e`.
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .BadStream { .. } => "bad_request"
+        .UnsupportedType { .. } => "unsupported_arrow_type"
+        .Sql { .. } => "sql_error"
+        .Execution { .. } => "execution_error"
+        .UnknownOption { .. } => "unknown_option"
+        .InvalidOption { .. } => "invalid_option_value"
+        .NotFound { .. } => "not_found"
+        .Internal { .. } => "internal_error"
+    }
+}
+
+/// Default HTTP status code corresponding to `e`.
+pub fn Error.http_status(e: Error) -> u16 {
+    match e {
+        .BadStream { .. } | .Sql { .. } | .UnknownOption { .. } | .InvalidOption { .. } => 400u16
+        .UnsupportedType { .. } => 415u16
+        .Execution { .. } => 422u16
+        .NotFound { .. } => 404u16
+        .Internal { .. } => 500u16
+    }
+}
+
+// ============================================================================
+// ASCII, SQL Quoting & Date/Timestamp/Float Formatting Helpers
+// ============================================================================
+
+/// Convert ASCII uppercase letters to lowercase (preserving all other bytes).
+pub fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Convert ASCII lowercase letters to uppercase (preserving all other bytes).
+pub fn ascii_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Single-quote a SQL string literal, doubling embedded single quotes.
+pub fn sql_quote_string(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 2)
+    out.push_byte('\'')
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '\'' {
+            out.push_byte('\'')
+            out.push_byte('\'')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "''"
+}
+
+/// SQL `LIKE` pattern matcher supporting `%`, `_`, and `\` escape (Chargewire spec §10).
+pub fn sql_like_match(pattern: str, text: str) -> bool {
+    let pb: [u8] = pattern
+    let tb: [u8] = text
+    sql_like_rec(pb, 0, tb, 0)
+}
+
+priv fn sql_like_rec(pb: [u8], pi: u64, tb: [u8], ti: u64) -> bool {
+    let p = pi
+    let t = ti
+    while p < pb.len() {
+        let pc = pb[p]
+        if pc == '\\' && p + 1 < pb.len() {
+            if t >= tb.len() || tb[t] != pb[p + 1] {
+                return false
+            }
+            p += 2
+            t += 1
+            continue
+        }
+        if pc == '%' {
+            while p < pb.len() && pb[p] == '%' { p += 1 }
+            if p >= pb.len() { return true }
+            for k in t..=tb.len() {
+                if sql_like_rec(pb, p, tb, k) { return true }
+            }
+            return false
+        }
+        if pc == '_' {
+            if t >= tb.len() { return false }
+            p += 1
+            t += 1
+            continue
+        }
+        if t >= tb.len() || tb[t] != pc {
+            return false
+        }
+        p += 1
+        t += 1
+    }
+    t == tb.len()
+}
+
+priv fn hex_nibble_upper(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn format_year_4(y: i64) -> str {
+    if y < 10 { "000$y" }
+    else if y < 100 { "00$y" }
+    else if y < 1000 { "0$y" }
+    else { "$y" }
+}
+
+/// Format days since Unix epoch (`1970-01-01`) as `YYYY-MM-DD`.
+pub fn format_date_days(days: i64) -> str {
+    if days >= 2_147_483_647 { return "infinity" }
+    if days <= -2_147_483_647 { return "-infinity" }
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if m <= 2 { y + 1 } else { y }
+    let mm = if m < 10 { "0$m" } else { "$m" }
+    let dd = if d < 10 { "0$d" } else { "$d" }
+    if yr <= 0 {
+        let bc_yr = 1 - yr
+        return "${format_year_4(bc_yr)}-$mm-$dd (BC)"
+    }
+    "${format_year_4(yr)}-$mm-$dd"
+}
+
+/// Format microseconds since Unix epoch as `YYYY-MM-DD HH:MM:SS[.ffffff]`.
+pub fn format_timestamp_us(us: i64) -> str {
+    if us == 9_223_372_036_854_775_807 { return "infinity" }
+    if us <= -9_223_372_036_854_775_807 { return "-infinity" }
+    let sq = us / 1_000_000
+    let sr = us % 1_000_000
+    let sec = if sr < 0 { sq - 1 } else { sq }
+    let dq = sec / 86400
+    let dr = sec % 86400
+    let days = if dr < 0 { dq - 1 } else { dq }
+    let rem = sec - days * 86400
+    let hh = rem / 3600
+    let mm = (rem % 3600) / 60
+    let ss = rem % 60
+    let h_s = if hh < 10 { "0$hh" } else { "$hh" }
+    let m_s = if mm < 10 { "0$mm" } else { "$mm" }
+    let s_s = if ss < 10 { "0$ss" } else { "$ss" }
+    let base = "${format_date_days(days)} $h_s:$m_s:$s_s"
+    let rem_us = ((us % 1_000_000) + 1_000_000) % 1_000_000
+    if rem_us == 0 {
+        return base
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 7)
+    out.push_str(base)
+    out.push_byte('.')
+    let frac: [u8; 6] = ['0'; 6]
+    let d = rem_us
+    let div: i64 = 100_000
+    for k in 0..6 {
+        frac[k] = (48i64 + d / div).to_u8()
+        d = d % div
+        div = div / 10
+    }
+    let end: u64 = 6
+    while end > 0 && frac[end - 1] == '0' { end -= 1 }
+    for k in 0..end { out.push_byte(frac[k]) }
+    out.to_str() ?? base
+}
+
+/// Format an `f64` cleanly for SQL literals / decimal conversion (handles NaN / Inf).
+pub fn format_f64_clean(x: f64) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    if std.f64.is_infinite(x) { return if x < 0.0 { "-inf" } else { "inf" } }
+    std.text.show(x)
+}
+
+priv fn format_blob_display(bs: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b <= 0x1F || b >= 0x7F || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('x')
+            out.push_byte(hex_nibble_upper((b >> 4) & 0x0F))
+            out.push_byte(hex_nibble_upper(b & 0x0F))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv const MAX_TS_DATE_DAYS: i64 = 106_751_991
+
+priv fn date_days_to_timestamp_us(d: i64) -> Option<i64> {
+    if d > MAX_TS_DATE_DAYS || d < -MAX_TS_DATE_DAYS { return .None }
+    .Some(d * 86_400_000_000)
+}
+
+/// Parse `YYYY-MM-DD` (including optional `BC` / `(BC)`) into days since `1970-01-01`.
+pub fn parse_date_days(s: str) -> Option<i64> {
+    let t = s.trim()
+    let is_bc = false
+    let u = ascii_upper(t)
+    if u.ends_with("(BC)") && t.len() > 4 {
+        is_bc = true
+        let prefix: view str = t[0..(t.len() - 4)]
+        t = prefix.to_owned().trim()
+    } else if u.ends_with(" BC") && t.len() > 3 {
+        is_bc = true
+        let prefix: view str = t[0..(t.len() - 3)]
+        t = prefix.to_owned().trim()
+    }
+    let parts = t.split("-")
+    if parts.len() != 3 { return .None }
+    let raw_y = (try std.num.parse_i64(parts[0])).ok() ?? return .None
+    let m = (try std.num.parse_i64(parts[1])).ok() ?? return .None
+    let d = (try std.num.parse_i64(parts[2])).ok() ?? return .None
+    if m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    let y: i64 = if is_bc {
+        if raw_y < 1 || raw_y > 5_877_642 { return .None }
+        1 - raw_y
+    } else {
+        if raw_y < -5_877_642 || raw_y > 5_881_580 { return .None }
+        raw_y
+    }
+    let yr = if m <= 2 { y - 1 } else { y }
+    let era = if yr >= 0 { yr / 400 } else { (yr - 399) / 400 }
+    let yoe = yr - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    if days < -2_147_483_646 || days > 2_147_483_646 { return .None }
+    .Some(days)
+}
+
+// ============================================================================
+// Column Types, Rich Logical Types & Schema Model
+// ============================================================================
+
+/// Standalone columnar storage type for values carried in a `ColumnVector`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ColumnType {
+    Null
+    Bool
+    Int64
+    Float64
+    Varchar
+    Date
+    Timestamp
+    Blob
+}
+
+/// Canonical SQL label for a `ColumnType`.
+pub fn ColumnType.label(t: ColumnType) -> str {
+    match t {
+        .Null => "NULL"
+        .Bool => "BOOLEAN"
+        .Int64 => "BIGINT"
+        .Float64 => "DOUBLE"
+        .Varchar => "VARCHAR"
+        .Date => "DATE"
+        .Timestamp => "TIMESTAMP"
+        .Blob => "BLOB"
+    }
+}
+
+/// Parse a SQL type name into its canonical `ColumnType`.
+pub fn ColumnType.parse(s: str) -> Option<ColumnType> {
+    let u = ascii_upper(s.trim())
+    if u == "NULL" || u == "SQLNULL" { return .Some(.Null) }
+    if u == "BOOL" || u == "BOOLEAN" || u == "LOGICAL" { return .Some(.Bool) }
+    if u == "TINYINT" || u == "SMALLINT" || u == "INT" || u == "INTEGER" || u == "BIGINT"
+        || u == "INT1" || u == "INT2" || u == "INT4" || u == "INT8" || u == "INT32" || u == "INT64"
+        || u == "UTINYINT" || u == "USMALLINT" || u == "UINTEGER" || u == "UBIGINT"
+        || u == "UINT8" || u == "UINT16" || u == "UINT32" || u == "UINT64"
+    {
+        return .Some(.Int64)
+    }
+    if u == "FLOAT" || u == "REAL" || u == "FLOAT4" || u == "DOUBLE" || u == "FLOAT8"
+        || u.starts_with("DECIMAL") || u.starts_with("NUMERIC") || u.starts_with("DEC(")
+    {
+        return .Some(.Float64)
+    }
+    if u == "DATE" { return .Some(.Date) }
+    if u.starts_with("TIMESTAMP") || u == "DATETIME" { return .Some(.Timestamp) }
+    if u == "BLOB" || u == "BYTEA" || u == "BINARY" || u == "VARBINARY" { return .Some(.Blob) }
+    if u == "VARCHAR" || u == "TEXT" || u == "STRING" || u == "CHAR" || u == "INTERVAL" || u == "TIME" {
+        return .Some(.Varchar)
+    }
+    .None
+}
+
+/// Named child field inside a rich `LogicalType.Struct`.
+@derive(Eq, Show)
+pub struct StructField {
+    pub name: str
+    pub ty: LogicalType
+    pub nullable: bool = true
+}
+
+/// Full rich logical SQL / Arrow type descriptor (including `Decimal128`, `MonthDayNanoInterval`,
+/// `List<T>`, `Struct`, `Map<K, V>`, `Timestamp(unit, tz)`, `Time64`, `LargeUtf8`).
+@derive(Eq, Show)
+pub enum LogicalType {
+    Null
+    Bool
+    Int8
+    Int16
+    Int32
+    Int64
+    UInt8
+    UInt16
+    UInt32
+    UInt64
+    Float32
+    Float64
+    Utf8
+    LargeUtf8
+    Binary
+    Date32
+    Time64Us
+    Timestamp { unit: arrow.TimeUnit, timezone: Option<str> }
+    Decimal128 { precision: u8, scale: i8 }
+    IntervalMdn
+    List { item: Box<LogicalType> }
+    Struct { fields: Vec<StructField> }
+    Map { key: Box<LogicalType>, value: Box<LogicalType>, keys_sorted: bool }
+}
+
+pub fn LogicalType.from_column_type(ty: ColumnType) -> LogicalType {
+    match ty {
+        .Null => .Null
+        .Bool => .Bool
+        .Int64 => .Int64
+        .Float64 => .Float64
+        .Varchar => .Utf8
+        .Date => .Date32
+        .Timestamp => .Timestamp { unit: arrow.TimeUnit.Microsecond, timezone: .None }
+        .Blob => .Binary
+    }
+}
+
+pub fn LogicalType.to_column_type(lt: LogicalType) -> ColumnType {
+    match lt {
+        .Null => .Null
+        .Bool => .Bool
+        .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 => .Int64
+        .Float32 | .Float64 | .Decimal128 { .. } => .Float64
+        .Date32 => .Date
+        .Timestamp { .. } => .Timestamp
+        .Binary => .Blob
+        .Utf8 | .LargeUtf8 | .Time64Us | .IntervalMdn | .List { .. } | .Struct { .. } | .Map { .. } => .Varchar
+    }
+}
+
+pub fn LogicalType.sql_name(lt: LogicalType) -> str {
+    match lt {
+        .Null => "SQLNULL"
+        .Bool => "BOOLEAN"
+        .Int8 => "TINYINT"
+        .Int16 => "SMALLINT"
+        .Int32 => "INTEGER"
+        .Int64 => "BIGINT"
+        .UInt8 => "UTINYINT"
+        .UInt16 => "USMALLINT"
+        .UInt32 => "UINTEGER"
+        .UInt64 => "UBIGINT"
+        .Float32 => "FLOAT"
+        .Float64 => "DOUBLE"
+        .Utf8 | .LargeUtf8 => "VARCHAR"
+        .Binary => "BLOB"
+        .Date32 => "DATE"
+        .Time64Us => "TIME"
+        .Timestamp { timezone, .. } => if timezone.is_some() { "TIMESTAMPTZ" } else { "TIMESTAMP" }
+        .Decimal128 { precision, scale } => "DECIMAL($precision, $scale)"
+        .IntervalMdn => "INTERVAL"
+        .List { item } => "${item.view().sql_name()}[]"
+        .Struct { .. } => "STRUCT"
+        .Map { key, value, .. } => "MAP(${key.view().sql_name()}, ${value.view().sql_name()})"
+    }
+}
+
+/// Named column descriptor with optional rich logical type and Flight SQL metadata attributes.
+@derive(Eq, Show)
+pub struct ColumnSpec {
+    pub name: str
+    pub ty: ColumnType
+    pub logical_type: Option<LogicalType> = .None
+    pub nullable: bool = true
+    pub remarks: Option<str> = .None
+    pub default_sql: Option<str> = .None
+    pub auto_increment: bool = false
+    pub type_name: Option<str> = .None
+}
+
+pub fn ColumnSpec.new(move name: str, ty: ColumnType) -> ColumnSpec {
+    ColumnSpec { name: move name, ty }
+}
+
+pub fn ColumnSpec.with_logical(move name: str, move logical_type: LogicalType, nullable: bool) -> ColumnSpec {
+    let ty = logical_type.to_column_type()
+    ColumnSpec {
+        name: move name
+        ty
+        logical_type: .Some(move logical_type)
+        nullable
+    }
+}
+
+/// Ordered list of named columns describing a result set or table.
+@derive(Eq, Show)
+pub struct Schema {
+    pub columns: Vec<ColumnSpec>
+}
+
+pub fn Schema.new(move columns: Vec<ColumnSpec>) -> Schema {
+    Schema { columns: move columns }
+}
+
+pub fn Schema.len(s: Schema) -> u64 {
+    s.columns.len()
+}
+
+pub fn Schema.is_empty(s: Schema) -> bool {
+    s.columns.is_empty()
+}
+
+/// Case-insensitive lookup of a column index by name.
+pub fn Schema.find_column(s: Schema, name: str) -> Option<u64> {
+    let want = ascii_lower(name)
+    for i in 0..s.columns.len() {
+        if ascii_lower(s.columns[i].name) == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Scalar Values, Validity Bitmaps, ColumnVectors & RowBatches
+// ============================================================================
+
+/// Scalar value carried in a `ColumnVector` or `RowBatch`.
+pub enum Value {
+    Null
+    Bool(bool)
+    Int64(i64)
+    Float64(f64)
+    Varchar(str)
+    Date(i64)
+    Timestamp(i64)
+    Blob(Vec<u8>)
+}
+
+pub fn Value.ty(v: Value) -> ColumnType {
+    match v {
+        .Null => .Null
+        .Bool(_) => .Bool
+        .Int64(_) => .Int64
+        .Float64(_) => .Float64
+        .Varchar(_) => .Varchar
+        .Date(_) => .Date
+        .Timestamp(_) => .Timestamp
+        .Blob(_) => .Blob
+    }
+}
+
+pub fn Value.is_null(v: Value) -> bool {
+    v is .Null
+}
+
+/// Exact typed equality between two `Value`s (treats NaN == NaN and compares finite floats bit-for-bit).
+pub fn Value.equals(a: Value, b: Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Int64(x) => if b is .Int64(y) { x == y } else { false }
+        .Float64(x) => if b is .Float64(y) {
+            if std.f64.is_nan(x) && std.f64.is_nan(y) {
+                true
+            } else {
+                std.f64.to_bits(x) == std.f64.to_bits(y)
+            }
+        } else {
+            false
+        }
+        .Varchar(x) => if b is .Varchar(y) { x == y } else { false }
+        .Date(x) => if b is .Date(y) { x == y } else { false }
+        .Timestamp(x) => if b is .Timestamp(y) { x == y } else { false }
+        .Blob(x) => if b is .Blob(y) { x.view_of().eq(y.view_of()) } else { false }
+    }
+}
+
+/// Format a `Value` using canonical SQL display conventions.
+pub fn Value.to_display_str(v: Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int64(x) => "$x"
+        .Float64(x) => format_f64_clean(x)
+        .Varchar(s) => s.clone()
+        .Date(d) => format_date_days(d)
+        .Timestamp(ts) => format_timestamp_us(ts)
+        .Blob(bs) => format_blob_display(bs.view_of())
+    }
+}
+
+/// Cast a scalar `Value` to `target` `ColumnType` (returns `.Null` when conversion fails).
+pub fn Value.cast_to(v: Value, target: ColumnType) -> Value {
+    if v is .Null || target is .Null { return .Null }
+    match target {
+        .Bool => match v {
+            .Bool(b) => .Bool(b)
+            .Int64(i) => .Bool(i != 0)
+            .Float64(f) => .Bool(f != 0.0)
+            .Varchar(s) => {
+                let u = ascii_upper(s.trim())
+                if u == "TRUE" || u == "T" || u == "1" || u == "YES" {
+                    .Bool(true)
+                } else if u == "FALSE" || u == "F" || u == "0" || u == "NO" {
+                    .Bool(false)
+                } else {
+                    .Null
+                }
+            }
+            _ => .Null
+        }
+        .Int64 => match v {
+            .Int64(i) => .Int64(i)
+            .Bool(b) => .Int64(if b { 1 } else { 0 })
+            .Float64(f) => {
+                if std.f64.is_nan(f) || std.f64.is_infinite(f) { return .Null }
+                let r = if f >= 0.0 { f + 0.5 } else { f - 0.5 }
+                if r >= 9223372036854775808.0 || r < -9223372036854775808.0 { return .Null }
+                .Int64(r.to_i64())
+            }
+            .Date(d) => .Int64(d)
+            .Timestamp(ts) => .Int64(ts)
+            .Varchar(s) => {
+                let t = s.trim()
+                if (try std.num.parse_i64(t)).ok() is .Some(i) {
+                    .Int64(i)
+                } else if (try std.num.parse_f64(t)).ok() is .Some(f) {
+                    if std.f64.is_nan(f) || std.f64.is_infinite(f)
+                        || f >= 9223372036854775808.0 || f < -9223372036854775808.0
+                    {
+                        .Null
+                    } else {
+                        .Int64(f.to_i64())
+                    }
+                } else {
+                    .Null
+                }
+            }
+            _ => .Null
+        }
+        .Float64 => match v {
+            .Float64(f) => .Float64(f)
+            .Int64(i) => .Float64(i.to_f64())
+            .Bool(b) => .Float64(if b { 1.0 } else { 0.0 })
+            .Varchar(s) => {
+                if (try std.num.parse_f64(s.trim())).ok() is .Some(f) {
+                    .Float64(f)
+                } else {
+                    .Null
+                }
+            }
+            _ => .Null
+        }
+        .Varchar => .Varchar(v.to_display_str())
+        .Date => match v {
+            .Date(d) => .Date(d)
+            .Int64(i) => .Date(i)
+            .Timestamp(ts) => .Date(ts / 86_400_000_000)
+            .Varchar(s) => match parse_date_days(s) {
+                .Some(d) => .Date(d)
+                .None => .Null
+            }
+            _ => .Null
+        }
+        .Timestamp => match v {
+            .Timestamp(ts) => .Timestamp(ts)
+            .Date(d) => match date_days_to_timestamp_us(d) {
+                .Some(us) => .Timestamp(us)
+                .None => .Null
+            }
+            .Int64(i) => .Timestamp(i)
+            .Varchar(s) => match parse_date_days(s) {
+                .Some(d) => match date_days_to_timestamp_us(d) {
+                    .Some(us) => .Timestamp(us)
+                    .None => .Null
+                }
+                .None => .Null
+            }
+            _ => .Null
+        }
+        .Blob => match v {
+            .Blob(b) => .Blob(b.clone())
+            .Varchar(s) => .Blob(std.bytes.of_str(s))
+            _ => .Blob(std.bytes.of_str(v.to_display_str()))
+        }
+        .Null => .Null
+    }
+}
+
+/// Packed 64-bit validity bitmap with a zero-allocation fast path when all rows are non-NULL.
+pub struct ValidityMask {
+    pub all_valid: bool = true
+    pub bits: Vec<u64> = []
+}
+
+pub fn ValidityMask.all_valid_mask() -> ValidityMask {
+    ValidityMask { all_valid: true, bits: [] }
+}
+
+pub fn ValidityMask.ensure_allocated(mut m: ValidityMask, len: u64) {
+    if !m.all_valid {
+        let want_words = (len + 63) / 64
+        if want_words > m.bits.len() {
+            m.bits.reserve(want_words - m.bits.len())
+            while m.bits.len() < want_words {
+                m.bits.push(std.u64.MAX)
+            }
+        }
+        return
+    }
+    let words = (len + 63) / 64
+    m.bits = Vec.with_capacity(words)
+    for _i in 0..words {
+        m.bits.push(std.u64.MAX)
+    }
+    m.all_valid = false
+}
+
+pub fn ValidityMask.is_valid(m: ValidityMask, row: u64) -> bool {
+    if m.all_valid { return true }
+    let w = row >> 6
+    if w >= m.bits.len() { return true }
+    ((m.bits[w] >> (row & 63)) & 1) != 0
+}
+
+pub fn ValidityMask.set_null(mut m: ValidityMask, row: u64, total_len: u64) {
+    let cap = std.num.max(total_len, row + 1)
+    m.ensure_allocated(cap)
+    let w = row >> 6
+    let bit = 1u64 << (row & 63)
+    m.bits[w] = m.bits[w] & (~bit)
+}
+
+pub fn ValidityMask.set_valid(mut m: ValidityMask, row: u64) {
+    if m.all_valid { return }
+    let w = row >> 6
+    if w >= m.bits.len() { return }
+    let bit = 1u64 << (row & 63)
+    m.bits[w] = m.bits[w] | bit
+}
+
+pub fn ValidityMask.count_valid(m: ValidityMask, len: u64) -> u64 {
+    if m.all_valid { return len }
+    let full_words = len >> 6
+    let count: u64 = 0
+    for w in 0..full_words {
+        if w < m.bits.len() {
+            count += m.bits[w].popcount()
+        } else {
+            count += 64
+        }
+    }
+    let rem = len & 63
+    if rem > 0 {
+        if full_words < m.bits.len() {
+            let mask = (1u64 << rem) - 1
+            count += (m.bits[full_words] & mask).popcount()
+        } else {
+            count += rem
+        }
+    }
+    count
+}
+
+/// Typed columnar array with packed validity bitmap.
+pub struct ColumnVector {
+    pub ty: ColumnType
+    pub len: u64 = 0
+    pub validity: ValidityMask = ValidityMask.all_valid_mask()
+    pub bools: Vec<u8> = []
+    pub ints: Vec<i64> = []
+    pub floats: Vec<f64> = []
+    pub strs: Vec<str> = []
+    pub blobs: Vec<Vec<u8>> = []
+}
+
+pub fn ColumnVector.with_capacity(ty: ColumnType, cap: u64) -> ColumnVector {
+    let col = ColumnVector { ty }
+    match ty {
+        .Null => {}
+        .Bool => { col.bools = Vec.with_capacity(cap) }
+        .Int64 | .Date | .Timestamp => { col.ints = Vec.with_capacity(cap) }
+        .Float64 => { col.floats = Vec.with_capacity(cap) }
+        .Varchar => { col.strs = Vec.with_capacity(cap) }
+        .Blob => { col.blobs = Vec.with_capacity(cap) }
+    }
+    col
+}
+
+pub fn ColumnVector.from_bool(move vals: Vec<u8>) -> ColumnVector {
+    let n = vals.len()
+    ColumnVector { ty: .Bool, len: n, bools: move vals }
+}
+
+pub fn ColumnVector.from_i64(move vals: Vec<i64>) -> ColumnVector {
+    let n = vals.len()
+    ColumnVector { ty: .Int64, len: n, ints: move vals }
+}
+
+pub fn ColumnVector.from_f64(move vals: Vec<f64>) -> ColumnVector {
+    let n = vals.len()
+    ColumnVector { ty: .Float64, len: n, floats: move vals }
+}
+
+pub fn ColumnVector.from_str(move vals: Vec<str>) -> ColumnVector {
+    let n = vals.len()
+    ColumnVector { ty: .Varchar, len: n, strs: move vals }
+}
+
+pub fn ColumnVector.from_date(move vals: Vec<i64>) -> ColumnVector {
+    let n = vals.len()
+    ColumnVector { ty: .Date, len: n, ints: move vals }
+}
+
+pub fn ColumnVector.from_timestamp(move vals: Vec<i64>) -> ColumnVector {
+    let n = vals.len()
+    ColumnVector { ty: .Timestamp, len: n, ints: move vals }
+}
+
+pub fn ColumnVector.from_blob(move vals: Vec<Vec<u8>>) -> ColumnVector {
+    let n = vals.len()
+    ColumnVector { ty: .Blob, len: n, blobs: move vals }
+}
+
+pub fn ColumnVector.push_null(mut col: ColumnVector) {
+    let row = col.len
+    match col.ty {
+        .Null => {}
+        .Bool => col.bools.push(0)
+        .Int64 | .Date | .Timestamp => col.ints.push(0)
+        .Float64 => col.floats.push(0.0)
+        .Varchar => col.strs.push("")
+        .Blob => col.blobs.push([])
+    }
+    col.len += 1
+    col.validity.set_null(row, col.len)
+}
+
+pub fn ColumnVector.push_bool(mut col: ColumnVector, b: bool) {
+    col.bools.push(if b { 1 } else { 0 })
+    col.len += 1
+    if !col.validity.all_valid {
+        col.validity.ensure_allocated(col.len)
+        col.validity.set_valid(col.len - 1)
+    }
+}
+
+pub fn ColumnVector.push_i64(mut col: ColumnVector, x: i64) {
+    if col.ty is .Float64 {
+        col.floats.push(x.to_f64())
+    } else {
+        col.ints.push(x)
+    }
+    col.len += 1
+    if !col.validity.all_valid {
+        col.validity.ensure_allocated(col.len)
+        col.validity.set_valid(col.len - 1)
+    }
+}
+
+pub fn ColumnVector.push_f64(mut col: ColumnVector, x: f64) {
+    if col.ty is .Int64 {
+        col.ints.push(x.to_i64())
+    } else {
+        col.floats.push(x)
+    }
+    col.len += 1
+    if !col.validity.all_valid {
+        col.validity.ensure_allocated(col.len)
+        col.validity.set_valid(col.len - 1)
+    }
+}
+
+pub fn ColumnVector.push_str(mut col: ColumnVector, move s: str) {
+    col.strs.push(move s)
+    col.len += 1
+    if !col.validity.all_valid {
+        col.validity.ensure_allocated(col.len)
+        col.validity.set_valid(col.len - 1)
+    }
+}
+
+pub fn ColumnVector.push_blob(mut col: ColumnVector, move b: Vec<u8>) {
+    col.blobs.push(move b)
+    col.len += 1
+    if !col.validity.all_valid {
+        col.validity.ensure_allocated(col.len)
+        col.validity.set_valid(col.len - 1)
+    }
+}
+
+pub fn ColumnVector.push_value(mut col: ColumnVector, val: Value) {
+    if val is .Null {
+        col.push_null()
+        return
+    }
+    let coerced = if val.ty() == col.ty { val.clone() } else { val.cast_to(col.ty) }
+    if coerced is .Null {
+        col.push_null()
+        return
+    }
+    match col.ty {
+        .Null => {}
+        .Bool => if coerced is .Bool(b) { col.bools.push(if b { 1 } else { 0 }) } else { col.bools.push(0) }
+        .Int64 => if coerced is .Int64(x) { col.ints.push(x) } else { col.ints.push(0) }
+        .Float64 => if coerced is .Float64(x) { col.floats.push(x) } else { col.floats.push(0.0) }
+        .Varchar => if move coerced is .Varchar(s) { col.strs.push(move s) } else { col.strs.push("") }
+        .Date => if coerced is .Date(d) { col.ints.push(d) } else { col.ints.push(0) }
+        .Timestamp => if coerced is .Timestamp(t) { col.ints.push(t) } else { col.ints.push(0) }
+        .Blob => if move coerced is .Blob(b) { col.blobs.push(move b) } else { col.blobs.push([]) }
+    }
+    col.len += 1
+    if !col.validity.all_valid {
+        col.validity.ensure_allocated(col.len)
+        col.validity.set_valid(col.len - 1)
+    }
+}
+
+pub fn ColumnVector.get_value(col: ColumnVector, row: u64) -> Value {
+    if row >= col.len || !col.validity.is_valid(row) {
+        return .Null
+    }
+    match col.ty {
+        .Null => .Null
+        .Bool => .Bool(col.bools[row] != 0)
+        .Int64 => .Int64(col.ints[row])
+        .Float64 => .Float64(col.floats[row])
+        .Varchar => .Varchar(col.strs[row].clone())
+        .Date => .Date(col.ints[row])
+        .Timestamp => .Timestamp(col.ints[row])
+        .Blob => .Blob(col.blobs[row].clone())
+    }
+}
+
+pub fn ColumnVector.equals(a: ColumnVector, b: ColumnVector) -> bool {
+    if a.ty != b.ty || a.len != b.len { return false }
+    for r in 0..a.len {
+        if !a.get_value(r).equals(b.get_value(r)) { return false }
+    }
+    true
+}
+
+/// Columnar batch carrying a `Schema` (optional/inferred), typed `ColumnVector`s, and `row_count`.
+pub struct RowBatch {
+    pub columns: Vec<ColumnVector>
+    pub row_count: u64
+}
+
+pub fn RowBatch.from_columns(move cols: Vec<ColumnVector>) -> RowBatch {
+    let rows = if cols.is_empty() { 0 } else { cols[0].len }
+    RowBatch { columns: move cols, row_count: rows }
+}
+
+/// Build a `RowBatch` from column specifications and row-major `Value` slices.
+pub fn RowBatch.from_rows(specs: [ColumnSpec], rows: [Vec<Value>]) -> RowBatch {
+    let ncols = specs.len()
+    let nrows = rows.len()
+    let vecs: Vec<ColumnVector> = Vec.with_capacity(ncols)
+    for ci in 0..ncols {
+        vecs.push(ColumnVector.with_capacity(specs[ci].ty, nrows))
+    }
+    for r in 0..nrows {
+        for ci in 0..ncols {
+            if ci < rows[r].len() {
+                vecs[ci].push_value(rows[r][ci])
+            } else {
+                vecs[ci].push_null()
+            }
+        }
+    }
+    RowBatch { columns: move vecs, row_count: nrows }
+}
+
+pub fn RowBatch.column_count(b: RowBatch) -> u64 {
+    b.columns.len()
+}
+
+pub fn RowBatch.is_empty(b: RowBatch) -> bool {
+    b.row_count == 0
+}
+
+pub fn RowBatch.get_value(b: RowBatch, col: u64, row: u64) -> Value {
+    if col >= b.columns.len() { return .Null }
+    b.columns[col].get_value(row)
+}
+
+pub fn RowBatch.equals(a: RowBatch, b: RowBatch) -> bool {
+    if a.row_count != b.row_count || a.columns.len() != b.columns.len() {
+        return false
+    }
+    for ci in 0..a.columns.len() {
+        if !a.columns[ci].equals(b.columns[ci]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Split a `RowBatch` into slices of at most `max_rows` rows each.
+pub fn RowBatch.chunkify(batch: RowBatch, max_rows: u64) -> Vec<RowBatch> {
+    let cap = if max_rows == 0 { STANDARD_VECTOR_SIZE } else { max_rows }
+    if batch.row_count == 0 { return [] }
+    if batch.row_count <= cap { return [batch.clone()] }
+    let out: Vec<RowBatch> = []
+    let start: u64 = 0
+    while start < batch.row_count {
+        let end = std.num.min(start + cap, batch.row_count)
+        let n = end - start
+        let cols: Vec<ColumnVector> = Vec.with_capacity(batch.columns.len())
+        for ci in 0..batch.columns.len() {
+            let src = batch.columns[ci]
+            let dst = ColumnVector.with_capacity(src.ty, n)
+            for r in start..end {
+                dst.push_value(src.get_value(r))
+            }
+            cols.push(move dst)
+        }
+        out.push(RowBatch { columns: move cols, row_count: n })
+        start = end
+    }
+    out
+}
+
+// ============================================================================
+// Chargewire Protocol Domain Types
+// ============================================================================
+
+/// Kind of result returned by executing a SQL statement.
+@derive(Copy, Eq, Hash, Show)
+pub enum ResultKind {
+    None
+    Rows
+    Update
+}
+
+pub fn ResultKind.label(k: ResultKind) -> str {
+    match k {
+        .None => "none"
+        .Rows => "rows"
+        .Update => "update"
+    }
+}
+
+/// Session transaction state reported in `GET /sessions/{id}`.
+@derive(Copy, Eq, Hash, Show)
+pub enum TxState {
+    None
+    Open
+    Aborted
+}
+
+pub fn TxState.label(t: TxState) -> str {
+    match t {
+        .None => "none"
+        .Open => "open"
+        .Aborted => "aborted"
+    }
+}
+
+/// Bulk ingest mode (Chargewire spec §8.1).
+@derive(Copy, Eq, Hash, Show)
+pub enum IngestMode {
+    Create
+    Append
+    Replace
+    CreateAppend
+}
+
+pub fn IngestMode.parse(s: str) -> Option<IngestMode> {
+    let low = ascii_lower(s.trim())
+    if low == "create" { return .Some(.Create) }
+    if low == "append" { return .Some(.Append) }
+    if low == "replace" { return .Some(.Replace) }
+    if low == "create_append" { return .Some(.CreateAppend) }
+    .None
+}
+
+pub fn IngestMode.label(m: IngestMode) -> str {
+    match m {
+        .Create => "create"
+        .Append => "append"
+        .Replace => "replace"
+        .CreateAppend => "create_append"
+    }
+}
+
+/// Ingest target parameters shared by single ingest and partitioned ingest.
+@derive(Eq, Show)
+pub struct IngestTarget {
+    pub table: str
+    pub catalog: str = ""
+    pub schema: str = ""
+    pub mode: IngestMode = .CreateAppend
+    pub temporary: bool = false
+}
+
+/// Typed session option mutation.
+@derive(Eq, Show)
+pub enum SessionOption {
+    Catalog(str)
+    Schema(str)
+    Autocommit(bool)
+    SessionTag(str)
+    Custom { key: str, value_json: str }
+}
+
+/// Snapshot of active Chargewire session state passed to `SqlBackend` methods.
+pub struct SessionContext {
+    pub session_id: str
+    pub principal: str
+    pub catalog: str
+    pub schema: str
+    pub autocommit: bool
+    pub tx_state: TxState = .None
+    pub session_time_zone: str = "UTC"
+    pub custom_options: Map<str, str> = Map.new()
+}
+
+/// Bound SQL parameter set (positional `?` / `$1` or named `$name`).
+pub enum SqlParams {
+    None
+    Positional(Vec<str>)
+    Named(Map<str, str>)
+}
+
+/// Result returned by `SqlBackend.execute`.
+pub struct ExecResult {
+    pub kind: ResultKind
+    pub schema: Schema = Schema.new([])
+    pub arrow_schema: Option<arrow.Schema> = .None
+    pub batches: Vec<RowBatch> = []
+    pub rows_affected: Option<u64> = .None
+    pub async_pending: bool = false
+    pub updated_catalog: Option<str> = .None
+    pub updated_schema: Option<str> = .None
+    pub updated_tx_state: Option<TxState> = .None
+}
+
+pub fn ExecResult.rows(move schema: Schema, move batches: Vec<RowBatch>) -> ExecResult {
+    ExecResult {
+        kind: .Rows
+        schema: move schema
+        batches: move batches
+    }
+}
+
+pub fn ExecResult.rows_typed(
+    move arrow_schema: arrow.Schema,
+    move schema: Schema,
+    move batches: Vec<RowBatch>,
+) -> ExecResult {
+    ExecResult {
+        kind: .Rows
+        schema: move schema
+        arrow_schema: .Some(move arrow_schema)
+        batches: move batches
+    }
+}
+
+pub fn ExecResult.update(rows_affected: u64) -> ExecResult {
+    ExecResult {
+        kind: .Update
+        rows_affected: .Some(rows_affected)
+    }
+}
+
+pub fn ExecResult.empty_update() -> ExecResult {
+    ExecResult {
+        kind: .Update
+        rows_affected: .None
+    }
+}
+
+pub fn ExecResult.pending(move arrow_schema: arrow.Schema) -> ExecResult {
+    ExecResult {
+        kind: .Rows
+        arrow_schema: .Some(move arrow_schema)
+        async_pending: true
+    }
+}
+
+/// Static analysis result returned by `SqlBackend.prepare` (MUST NOT execute SQL).
+pub struct PrepareInfo {
+    pub parameter_schema: arrow.Schema
+    pub param_names: Vec<str> = []
+    pub result_kind: Option<ResultKind> = .None
+    pub result_schema: Option<arrow.Schema> = .None
+}
+
+/// Rich table schema metadata used to build Flight SQL `table_schema` IPC messages.
+@derive(Eq, Show)
+pub struct TableSchema {
+    pub catalog: str
+    pub schema: str
+    pub table: str
+    pub columns: Vec<ColumnSpec>
+    pub primary_keys: Vec<str> = []
+}
+
+/// Catalog entry returned by `SqlBackend.list_tables`.
+@derive(Eq, Show)
+pub struct CatalogObject {
+    pub catalog_name: Option<str>
+    pub db_schema_name: Option<str>
+    pub table_name: str
+    pub table_type: str
+    pub table_schema: Option<TableSchema> = .None
+}
+
+/// Database schema row returned by `SqlBackend.list_db_schemas`.
+@derive(Eq, Show)
+pub struct DbSchemaInfo {
+    pub catalog_name: Option<str>
+    pub db_schema_name: str
+}
+
+/// Row for `GET .../metadata/tables` (`CommandGetTables`).
+pub struct TableMetaRow {
+    pub catalog_name: Option<str>
+    pub db_schema_name: Option<str>
+    pub table_name: str
+    pub table_type: str
+    pub table_schema_bytes: Vec<u8> = []
+}
+
+/// Row for `GET .../metadata/primary-keys` (`CommandGetPrimaryKeys`).
+@derive(Eq, Show)
+pub struct PrimaryKeyRow {
+    pub catalog_name: Option<str>
+    pub db_schema_name: Option<str>
+    pub table_name: str
+    pub column_name: str
+    pub key_name: Option<str>
+    pub key_sequence: i32
+}
+
+/// Row for `imported-keys`, `exported-keys`, and `cross-reference` (13-column `KeysSchema`).
+@derive(Eq, Show)
+pub struct ForeignKeyRow {
+    pub pk_catalog_name: Option<str>
+    pub pk_db_schema_name: Option<str>
+    pub pk_table_name: str
+    pub pk_column_name: str
+    pub fk_catalog_name: Option<str>
+    pub fk_db_schema_name: Option<str>
+    pub fk_table_name: str
+    pub fk_column_name: str
+    pub key_sequence: i32
+    pub fk_key_name: Option<str>
+    pub pk_key_name: Option<str>
+    pub update_rule: u8 = 3u8
+    pub delete_rule: u8 = 3u8
+}
+
+/// Static server metadata returned by `GET .../metadata/server-info`.
+@derive(Eq, Show)
+pub struct ServerInfo {
+    pub server_name: str = "chargewire"
+    pub server_version: str = "0.1.0"
+    pub server_arrow_version: str = "1.0.0"
+    pub server_read_only: bool = false
+    pub sql_identifier_quote_char: str = "\""
+    pub sql_transactions_supported: bool = true
+}

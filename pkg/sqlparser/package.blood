@@ -1,0 +1,8 @@
+/// `sqlparser`: pure-Blood DuckDB 2.0 & PostgreSQL-dialect SQL lexer, AST, and parser.
+/// Zero runtime dependencies, zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "sqlparser"
+    version: "0.1.0"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,1394 @@
+namespace chargewire
+
+// ============================================================================
+// Engine-Agnostic `SqlBackend` Service & In-Memory Reference Backend
+// Any Blood database engine (bsqlite, analytics engines, Postgres proxies,
+// or custom stores) implements `SqlBackend` via a `layer` to serve Chargewire 1.0.
+// ============================================================================
+
+/// Engine-agnostic SQL execution, transaction, ingest, and catalog metadata service.
+/// Marked `shareable` so servers can share a backend across concurrent HTTP workers.
+pub shareable service SqlBackend {
+    /// Server identity and SQL capability metadata for `/metadata/server-info`.
+    fn server_info() -> ServerInfo {
+        ServerInfo {}
+    }
+
+    /// Called when a new Chargewire session is created.
+    fn open_session(ctx: SessionContext) fails { Error } {
+        let _ = ctx
+    }
+
+    /// Called when a Chargewire session is closed or evicted for idleness.
+    fn close_session(session_id: str) {
+        let _ = session_id
+    }
+
+    /// Return `true` if `catalog` exists and may be selected for `session_id`.
+    fn validate_catalog(session_id: str, catalog: str) -> bool {
+        let _ = session_id
+        let _ = catalog
+        true
+    }
+
+    /// Return `true` if `schema` exists within `catalog` for `session_id`.
+    fn validate_schema(session_id: str, catalog: str, schema: str) -> bool {
+        let _ = session_id
+        let _ = catalog
+        let _ = schema
+        true
+    }
+
+    /// Validate and apply a backend-specific session option (`POST /sessions`, `PATCH /sessions/{id}`).
+    fn apply_custom_option(ctx: SessionContext, key: str, value_json: str) fails { Error } {
+        let _ = ctx
+        let _ = value_json
+        fail .UnknownOption { option: key.clone(), message: "Unknown session option '$key'" }
+    }
+
+    /// Execute a SQL statement (after Chargewire parameter binding) in `ctx`.
+    /// Return `ExecResult.pending(...)` when an async or long-running statement stays `"running"`.
+    fn execute(
+        ctx: SessionContext,
+        sql: str,
+        is_async: bool,
+        timeout_ms: Option<u64>,
+    ) -> ExecResult fails { Error }
+
+    /// Statically analyze and describe a SQL statement WITHOUT executing it (spec §7.1).
+    fn prepare(ctx: SessionContext, sql: str) -> PrepareInfo fails { Error }
+
+    /// Begin a transaction for `ctx.session_id`.
+    fn begin_tx(ctx: SessionContext) fails { Error } {
+        let _ = ctx
+    }
+
+    /// Commit the active transaction for `ctx.session_id`.
+    fn commit_tx(ctx: SessionContext) fails { Error } {
+        let _ = ctx
+    }
+
+    /// Roll back the active transaction for `ctx.session_id`.
+    fn rollback_tx(ctx: SessionContext) fails { Error } {
+        let _ = ctx
+    }
+
+    /// Notify the backend that a queued or running statement was cancelled.
+    fn cancel_statement(session_id: str, statement_id: str) {
+        let _ = session_id
+        let _ = statement_id
+    }
+
+    /// Atomically bulk-ingest decoded Arrow batches into `target` (spec §8.1).
+    /// Returns the total number of rows ingested.
+    fn ingest(
+        ctx: SessionContext,
+        target: IngestTarget,
+        arrow_schema: arrow.Schema,
+        schema: Schema,
+        batches: [RowBatch],
+    ) -> u64 fails { Error }
+
+    /// Return available catalog names (`GET .../metadata/catalogs`).
+    fn list_catalogs(ctx: SessionContext) -> Vec<str> {
+        [ctx.catalog.clone()]
+    }
+
+    /// Return database schemas matching optional `catalog` and SQL `LIKE` `pattern`.
+    fn list_db_schemas(
+        ctx: SessionContext,
+        catalog: Option<str>,
+        pattern: Option<str>,
+    ) -> Vec<DbSchemaInfo> {
+        let c = ctx.catalog.clone()
+        let s = ctx.schema.clone()
+        if catalog is .Some(cf) && !cf.is_empty() && ascii_lower(cf) != ascii_lower(c) {
+            return []
+        }
+        if pattern is .Some(sp) && !sp.is_empty() && !sql_like_match(sp, s) {
+            return []
+        }
+        [DbSchemaInfo { catalog_name: .Some(move c), db_schema_name: move s }]
+    }
+
+    /// Return supported table types (`GET .../metadata/table-types`).
+    fn list_table_types(ctx: SessionContext) -> Vec<str> {
+        let _ = ctx
+        ["BASE TABLE", "LOCAL TEMPORARY", "VIEW"]
+    }
+
+    /// Return catalog objects matching optional filters (`GET .../metadata/tables`).
+    fn list_tables(
+        ctx: SessionContext,
+        catalog: Option<str>,
+        schema_pattern: Option<str>,
+        table_pattern: Option<str>,
+        table_types: Option<Vec<str>>,
+        include_schema: bool,
+    ) -> Vec<CatalogObject> {
+        let _ = ctx
+        let _ = catalog
+        let _ = schema_pattern
+        let _ = table_pattern
+        let _ = table_types
+        let _ = include_schema
+        []
+    }
+
+    /// Return primary key columns (`GET .../metadata/primary-keys`).
+    fn list_primary_keys(
+        ctx: SessionContext,
+        catalog: Option<str>,
+        db_schema: Option<str>,
+        table: Option<str>,
+    ) -> Vec<PrimaryKeyRow> {
+        let _ = ctx
+        let _ = catalog
+        let _ = db_schema
+        let _ = table
+        []
+    }
+
+    /// Return imported foreign keys (`GET .../metadata/imported-keys`).
+    fn list_imported_keys(
+        ctx: SessionContext,
+        catalog: Option<str>,
+        db_schema: Option<str>,
+        table: Option<str>,
+    ) -> Vec<ForeignKeyRow> {
+        let _ = ctx
+        let _ = catalog
+        let _ = db_schema
+        let _ = table
+        []
+    }
+
+    /// Return exported foreign keys (`GET .../metadata/exported-keys`).
+    fn list_exported_keys(
+        ctx: SessionContext,
+        catalog: Option<str>,
+        db_schema: Option<str>,
+        table: str,
+    ) -> Vec<ForeignKeyRow> {
+        let _ = ctx
+        let _ = catalog
+        let _ = db_schema
+        let _ = table
+        []
+    }
+
+    /// Return cross-reference foreign keys (`GET .../metadata/cross-reference`).
+    fn list_cross_reference(
+        ctx: SessionContext,
+        pk_catalog: Option<str>,
+        pk_db_schema: Option<str>,
+        pk_table: str,
+        fk_catalog: Option<str>,
+        fk_db_schema: Option<str>,
+        fk_table: str,
+    ) -> Vec<ForeignKeyRow> {
+        let _ = ctx
+        let _ = pk_catalog
+        let _ = pk_db_schema
+        let _ = pk_table
+        let _ = fk_catalog
+        let _ = fk_db_schema
+        let _ = fk_table
+        []
+    }
+}
+
+// ============================================================================
+// Reference In-Memory `SqlBackend` (`MemoryBackend`)
+// Supports tables, temp tables, transactions, ingest modes, column-by-name
+// binding, defaults, NOT NULL constraints, prepared describe, and metadata.
+// ============================================================================
+
+/// Stored table inside `MemoryBackendState`.
+pub struct MemoryTable {
+    pub catalog: str
+    pub schema: str
+    pub name: str
+    pub table_type: str = "BASE TABLE"
+    pub table_schema: TableSchema
+    pub arrow_schema: arrow.Schema
+    pub col_schema: Schema
+    pub batches: Vec<RowBatch> = []
+    pub defaults: Map<str, Value> = Map.new()
+}
+
+/// Mutable state backing `SqlBackend.Memory`.
+pub struct MemoryBackendState {
+    pub server_info: ServerInfo = ServerInfo {}
+    pub catalogs: Vec<str> = ["memory"]
+    pub schemas: Vec<DbSchemaInfo> = [DbSchemaInfo { catalog_name: .Some("memory"), db_schema_name: "main" }]
+    pub tables: Map<str, MemoryTable> = Map.new()
+    pub primary_keys: Vec<PrimaryKeyRow> = []
+    pub foreign_keys: Vec<ForeignKeyRow> = []
+    pub session_temps: Map<str, Map<str, MemoryTable>> = Map.new()
+    pub session_txs: Map<str, Map<str, MemoryTable>> = Map.new()
+    pub query_log: Vec<str> = []
+    pub cancelled_ids: Vec<str> = []
+}
+
+pub fn MemoryBackendState.new() -> MemoryBackendState {
+    MemoryBackendState {}
+}
+
+priv fn mem_table_key(catalog: str, schema: str, table: str) -> str {
+    "${ascii_upper(catalog.trim())}.${ascii_upper(schema.trim())}.${ascii_upper(table.trim())}"
+}
+
+pub fn MemoryBackendState.add_catalog(mut st: MemoryBackendState, name: str) {
+    let low = ascii_lower(name.trim())
+    if !low.is_empty() && !st.catalogs.contains(low) {
+        st.catalogs.push(low.clone())
+        st.add_schema(low, "main")
+    }
+}
+
+pub fn MemoryBackendState.add_schema(mut st: MemoryBackendState, catalog: str, schema: str) {
+    let c = ascii_lower(catalog.trim())
+    let s = schema.trim()
+    for ex in st.schemas {
+        if ascii_lower(ex.catalog_name ?? "") == c && ascii_lower(ex.db_schema_name) == ascii_lower(s) {
+            return
+        }
+    }
+    st.schemas.push(DbSchemaInfo { catalog_name: .Some(move c), db_schema_name: move s })
+}
+
+pub fn MemoryBackendState.register_table(
+    mut st: MemoryBackendState,
+    table_schema: TableSchema,
+    batches: [RowBatch],
+    defaults: Map<str, Value>,
+) {
+    let cat = table_schema.catalog.clone()
+    let sch = table_schema.schema.clone()
+    let tbl = table_schema.table.clone()
+    st.add_catalog(cat)
+    st.add_schema(cat, sch)
+    let key = mem_table_key(cat, sch, tbl)
+    let aschema = table_schema_to_flight_arrow_schema(table_schema)
+    let cschema = Schema.new(table_schema.columns.clone())
+    let bs: Vec<RowBatch> = []
+    for b in batches {
+        let parts = b.chunkify(STANDARD_VECTOR_SIZE)
+        for p in parts { bs.push(p.clone()) }
+    }
+    for pi in 0..table_schema.primary_keys.len() {
+        st.primary_keys.push(PrimaryKeyRow {
+            catalog_name: .Some(cat.clone())
+            db_schema_name: .Some(sch.clone())
+            table_name: tbl.clone()
+            column_name: table_schema.primary_keys[pi].clone()
+            key_name: .Some("${tbl}_pkey")
+            key_sequence: (pi + 1).to_i32()
+        })
+    }
+    let mt = MemoryTable {
+        catalog: move cat
+        schema: move sch
+        name: move tbl
+        table_type: "BASE TABLE"
+        table_schema: table_schema.clone()
+        arrow_schema: move aschema
+        col_schema: move cschema
+        batches: move bs
+        defaults: defaults.clone()
+    }
+    st.tables.insert(move key, move mt)
+}
+
+pub fn MemoryBackendState.register_foreign_key(mut st: MemoryBackendState, fk: ForeignKeyRow) {
+    st.foreign_keys.push(fk.clone())
+}
+
+/// Thread-safe handle to a `MemoryBackendState` for `SqlBackend.Memory`.
+pub struct MemoryBackendHandle {
+    pub inner: std.sync.Shared<std.sync.Mutex<MemoryBackendState>>
+}
+
+pub fn MemoryBackendHandle.new() -> MemoryBackendHandle {
+    MemoryBackendHandle {
+        inner: std.sync.Shared.new_mutex<MemoryBackendState>(MemoryBackendState.new())
+    }
+}
+
+pub fn MemoryBackendHandle.add_catalog(h: MemoryBackendHandle, name: str) {
+    std.sync.Shared.with_mutex<MemoryBackendState, ()>(h.inner, { mut st =>
+        st.add_catalog(name)
+    })
+}
+
+pub fn MemoryBackendHandle.add_schema(h: MemoryBackendHandle, catalog: str, schema: str) {
+    std.sync.Shared.with_mutex<MemoryBackendState, ()>(h.inner, { mut st =>
+        st.add_schema(catalog, schema)
+    })
+}
+
+pub fn MemoryBackendHandle.register_table(
+    h: MemoryBackendHandle,
+    table_schema: TableSchema,
+    batches: [RowBatch],
+    defaults: Map<str, Value>,
+) {
+    std.sync.Shared.with_mutex<MemoryBackendState, ()>(h.inner, { mut st =>
+        st.register_table(table_schema, batches, defaults)
+    })
+}
+
+pub fn MemoryBackendHandle.register_foreign_key(h: MemoryBackendHandle, fk: ForeignKeyRow) {
+    std.sync.Shared.with_mutex<MemoryBackendState, ()>(h.inner, { mut st =>
+        st.register_foreign_key(fk)
+    })
+}
+
+pub fn MemoryBackendHandle.query_log(h: MemoryBackendHandle) -> Vec<str> {
+    std.sync.Shared.with_mutex<MemoryBackendState, Vec<str>>(h.inner, { mut st =>
+        st.query_log.clone()
+    })
+}
+
+pub fn MemoryBackendHandle.cancelled_ids(h: MemoryBackendHandle) -> Vec<str> {
+    std.sync.Shared.with_mutex<MemoryBackendState, Vec<str>>(h.inner, { mut st =>
+        st.cancelled_ids.clone()
+    })
+}
+
+pub fn MemoryBackendHandle.table_row_count(
+    h: MemoryBackendHandle,
+    catalog: str,
+    schema: str,
+    table: str,
+) -> Option<u64> {
+    std.sync.Shared.with_mutex<MemoryBackendState, Option<u64>>(h.inner, { mut st =>
+        let k = mem_table_key(catalog, schema, table)
+        if st.tables.get_view(k) is .Some(t) {
+            let n: u64 = 0
+            for b in t.batches { n += b.row_count }
+            return .Some(n)
+        }
+        .None
+    })
+}
+
+pub fn MemoryBackendHandle.release(move h: MemoryBackendHandle) {
+    std.sync.Shared.release_mutex<MemoryBackendState>(move h.inner)
+}
+
+// --- Internal helpers for MemoryBackend ---
+
+priv fn mem_lookup_table(
+    st: MemoryBackendState,
+    ctx: SessionContext,
+    raw_name: str,
+) -> Option<MemoryTable> {
+    let trimmed = strip_sql_quotes(raw_name.trim())
+    let parts = trimmed.split(".")
+    if parts.len() == 1 {
+        // 1. Check session temp tables first.
+        let tkey = ascii_upper(parts[0])
+        if st.session_temps.get_view(ctx.session_id) is .Some(temps) {
+            if temps.get_view(tkey) is .Some(mt) {
+                return .Some(mt.to_owned())
+            }
+        }
+        let full = mem_table_key(ctx.catalog, ctx.schema, parts[0])
+        if st.session_txs.get_view(ctx.session_id) is .Some(txm) {
+            if txm.get_view(full) is .Some(mt) {
+                return .Some(mt.to_owned())
+            }
+            return .None
+        }
+        if st.tables.get_view(full) is .Some(mt) {
+            return .Some(mt.to_owned())
+        }
+        return .None
+    }
+    let (cat, sch, tbl) = if parts.len() == 2 {
+        (ctx.catalog.clone(), parts[0].clone(), parts[1].clone())
+    } else {
+        (parts[0].clone(), parts[1].clone(), parts[2].clone())
+    }
+    let full = mem_table_key(cat, sch, tbl)
+    if st.session_txs.get_view(ctx.session_id) is .Some(txm) {
+        if txm.get_view(full) is .Some(mt) { return .Some(mt.to_owned()) }
+        return .None
+    }
+    if st.tables.get_view(full) is .Some(mt) { return .Some(mt.to_owned()) }
+    .None
+}
+
+priv fn strip_sql_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        let iv: view str = t[1..(t.len() - 1)]
+        return iv.to_owned()
+    }
+    t
+}
+
+priv fn split_top_level_commas(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let depth: i64 = 0
+    let in_sq = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' {
+                if i + 1 < b.len() && b[i + 1] == '\'' {
+                    i += 2
+                    continue
+                }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true }
+        else if c == '(' || c == '[' || c == '{' { depth += 1 }
+        else if c == ')' || c == ']' || c == '}' { depth -= 1 }
+        else if c == ',' && depth == 0 {
+            let sv: view str = s[start..i]
+            out.push(sv.to_owned().trim())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start <= s.len() {
+        let sv: view str = s[start..s.len()]
+        let tail = sv.to_owned().trim()
+        if !tail.is_empty() { out.push(move tail) }
+    }
+    out
+}
+
+priv fn parse_mem_literal(expr: str) -> (Value, ColumnType, Option<arrow.Field>) {
+    let raw = expr.trim()
+    let up = ascii_upper(raw)
+    if up == "NULL" {
+        return (.Null, .Null, .None)
+    }
+    if up == "TRUE" {
+        return (.Bool(true), .Bool, .None)
+    }
+    if up == "FALSE" {
+        return (.Bool(false), .Bool, .None)
+    }
+    // Strip outer parens like `(-42)`
+    if raw.starts_with("(") && raw.ends_with(")") && raw.len() >= 2 {
+        let iv: view str = raw[1..(raw.len() - 1)]
+        return parse_mem_literal(iv.to_owned())
+    }
+    // CAST(<inner> AS <TYPE>)
+    if up.starts_with("CAST(") && raw.ends_with(")") && raw.len() > 6 {
+        let inner_v: view str = raw[5..(raw.len() - 1)]
+        let inner = inner_v.to_owned()
+        let inner_up = ascii_upper(inner)
+        if (try inner_up.find(" AS ")).ok() is .Some(as_pos) {
+            let lv: view str = inner[0..as_pos]
+            let tv: view str = inner[(as_pos + 4)..inner.len()]
+            let tstr = tv.to_owned().trim()
+            let (base_v, _, _) = parse_mem_literal(lv.to_owned())
+            let af = sql_type_to_arrow_field("v", tstr, true)
+            let ct = arrow_field_to_column_type(af)
+            let val: Value = if base_v is .Null { .Null } else { base_v.cast_to(ct) }
+            return (move val, ct, .Some(move af))
+        }
+    }
+    // INTERVAL '...'
+    if up.starts_with("INTERVAL ") {
+        let rest_v: view str = raw[9..raw.len()]
+        let iv = unquote_sql_str(rest_v.to_owned().trim())
+        return (.Varchar(move iv), .Varchar, .Some(new_interval_mdn_field("iv", true)))
+    }
+    // Single-quoted string
+    if raw.starts_with("'") && raw.ends_with("'") && raw.len() >= 2 {
+        return (.Varchar(unquote_sql_str(raw)), .Varchar, .None)
+    }
+    // Array literal `[...]`
+    if raw.starts_with("[") && raw.ends_with("]") {
+        let af = sql_type_to_arrow_field("arr", "INTEGER[]", true)
+        return (.Varchar(raw), .Varchar, .Some(move af))
+    }
+    // Integer
+    if (try std.num.parse_i64(raw)).ok() is .Some(iv) {
+        return (.Int64(iv), .Int64, .None)
+    }
+    // Float
+    if (try std.num.parse_f64(raw)).ok() is .Some(fv) {
+        return (.Float64(fv), .Float64, .None)
+    }
+    (.Varchar(raw), .Varchar, .None)
+}
+
+priv fn unquote_sql_str(s: str) -> str {
+    if s.len() >= 2 && s.starts_with("'") && s.ends_with("'") {
+        let iv: view str = s[1..(s.len() - 1)]
+        return iv.to_owned().replace("''", "'")
+    }
+    s.clone()
+}
+
+priv fn mem_exec_select_literals(proj: str) -> ExecResult {
+    let items = split_top_level_commas(proj)
+    let specs: Vec<ColumnSpec> = []
+    let afields: Vec<arrow.Field> = []
+    let cols: Vec<ColumnVector> = []
+    for idx in 0..items.len() {
+        let it = items[idx]
+        let up = ascii_upper(it)
+        let expr_s = it.clone()
+        let col_name = "col_$idx"
+        // Look for trailing ` AS <alias>` outside parens
+        let last_as: Option<u64> = .None
+        let pos: u64 = 0
+        while pos < up.len() {
+            if (try up.find_from(" AS ", pos)).ok() is .Some(p) {
+                let tail_v: view str = it[(p + 4)..it.len()]
+                let tail = tail_v.to_owned().trim()
+                if !tail.contains(")") && !tail.contains(" ") {
+                    last_as = .Some(p)
+                }
+                pos = p + 4
+            } else {
+                break
+            }
+        }
+        if last_as is .Some(ap) {
+            let ev: view str = it[0..ap]
+            let av: view str = it[(ap + 4)..it.len()]
+            expr_s = ev.to_owned().trim()
+            col_name = strip_sql_quotes(av.to_owned().trim())
+        }
+        let (val, ct, af_opt) = parse_mem_literal(expr_s)
+        let cv = ColumnVector.with_capacity(ct, 1)
+        cv.push_value(val)
+        cols.push(move cv)
+        let af = match af_opt {
+            .Some(f) => arrow.Field {
+                name: col_name.clone()
+                data_type: f.data_type
+                nullable: true
+                dict_id: f.dict_id
+                metadata: f.metadata
+            }
+            .None => arrow.Field.new(col_name, column_type_to_arrow(ct), true)
+        }
+        specs.push(ColumnSpec {
+            name: col_name
+            ty: ct
+            logical_type: .Some(arrow_field_to_logical_type(af))
+        })
+        afields.push(move af)
+    }
+    let batch = RowBatch.from_columns(move cols)
+    ExecResult.rows_typed(arrow.Schema.new(move afields), Schema.new(move specs), [move batch])
+}
+
+priv fn mem_execute(
+    mut st: MemoryBackendState,
+    ctx: SessionContext,
+    raw_sql: str,
+    is_async: bool,
+) -> ExecResult fails { Error } {
+    st.query_log.push(raw_sql.clone())
+    let sql = raw_sql.trim()
+    if sql.ends_with(";") && sql.len() > 1 {
+        let sv: view str = sql[0..(sql.len() - 1)]
+        sql = sv.to_owned().trim()
+    }
+    let up = ascii_upper(sql)
+
+    if up == "COMMIT" {
+        if ctx.tx_state is .None {
+            fail Error.exec("TransactionContext Error: cannot commit - no transaction is active")
+        }
+        if ctx.tx_state is .Open {
+            if st.session_txs.remove(ctx.session_id) is .Some(txm) {
+                st.tables = move txm
+            }
+        } else {
+            let _ = st.session_txs.remove(ctx.session_id)
+        }
+        let next_tx: TxState = if ctx.autocommit { .None } else {
+            st.session_txs.insert(ctx.session_id.clone(), st.tables.clone())
+            .Open
+        }
+        let r = ExecResult.empty_update()
+        r.updated_tx_state = .Some(next_tx)
+        return r
+    }
+    if up == "ROLLBACK" {
+        if ctx.tx_state is .None {
+            fail Error.exec("TransactionContext Error: cannot rollback - no transaction is active")
+        }
+        let _ = st.session_txs.remove(ctx.session_id)
+        let next_tx: TxState = if ctx.autocommit { .None } else {
+            st.session_txs.insert(ctx.session_id.clone(), st.tables.clone())
+            .Open
+        }
+        let r = ExecResult.empty_update()
+        r.updated_tx_state = .Some(next_tx)
+        return r
+    }
+    if up == "BEGIN" || up == "BEGIN TRANSACTION" {
+        if !(ctx.tx_state is .None) {
+            fail Error.exec("TransactionContext Error: transaction already active")
+        }
+        st.session_txs.insert(ctx.session_id.clone(), st.tables.clone())
+        let r = ExecResult.empty_update()
+        r.updated_tx_state = .Some(.Open)
+        return r
+    }
+
+    if ctx.tx_state is .Aborted {
+        fail Error.exec_with_state("TransactionContext Error: Current transaction is aborted (please ROLLBACK)", "25P02")
+    }
+    if up.contains("SYNTAX_ERROR") {
+        fail Error.sql_with_state("Parser Error: syntax error near SYNTAX_ERROR", "42601")
+    }
+    if up.contains("FAIL_EXEC") {
+        fail Error.exec_with_state("Runtime Error: simulated execution failure", "22012")
+    }
+
+    // USE <schema>
+    if up.starts_with("USE ") {
+        let rest_v: view str = sql[4..sql.len()]
+        let target_s = strip_sql_quotes(rest_v.to_owned().trim())
+        let r = ExecResult.empty_update()
+        r.updated_schema = .Some(move target_s)
+        return r
+    }
+
+    // CREATE SCHEMA [IF NOT EXISTS] <name>
+    if up.starts_with("CREATE SCHEMA ") {
+        let rest_v: view str = sql[14..sql.len()]
+        let rest = rest_v.to_owned().trim()
+        let rest_up = ascii_upper(rest)
+        let name_s = if rest_up.starts_with("IF NOT EXISTS ") {
+            let nv: view str = rest[14..rest.len()]
+            nv.to_owned().trim()
+        } else {
+            rest
+        }
+        let parts = name_s.split(".")
+        if parts.len() == 2 {
+            st.add_schema(strip_sql_quotes(parts[0]), strip_sql_quotes(parts[1]))
+        } else {
+            st.add_schema(ctx.catalog, strip_sql_quotes(name_s))
+        }
+        return ExecResult.empty_update()
+    }
+
+    // SELECT RANGE(<n>)
+    if up.starts_with("SELECT RANGE(") && up.ends_with(")") {
+        let nv: view str = sql[13..(sql.len() - 1)]
+        let n = (try std.num.parse_u64(nv.to_owned().trim())).ok() ?? 0
+        let aschema = arrow.Schema.new([arrow.Field.new("i", arrow.DataType.Int64, false)])
+        if n >= 10_000_000_000u64 {
+            let _ = is_async
+            return ExecResult.pending(move aschema)
+        }
+        let cschema = Schema.new([ColumnSpec.new("i", .Int64)])
+        let batches: Vec<RowBatch> = []
+        let cur: u64 = 0
+        while cur < n {
+            let take = std.num.min(STANDARD_VECTOR_SIZE, n - cur)
+            let cv = ColumnVector.with_capacity(.Int64, take)
+            for k in 0..take { cv.push_i64((cur + k).to_i64()) }
+            batches.push(RowBatch.from_columns([move cv]))
+            cur += take
+        }
+        return ExecResult.rows_typed(move aschema, move cschema, move batches)
+    }
+
+    // SELECT COUNT(*) FROM <table>
+    if up.starts_with("SELECT COUNT(*) FROM ") {
+        let tv: view str = sql[21..sql.len()]
+        let tname = tv.to_owned().trim()
+        let .Some(mt) = mem_lookup_table(st, ctx, tname) else {
+            fail Error.sql_with_state("Catalog Error: Table \"$tname\" does not exist", "42P01")
+        }
+        let total: i64 = 0
+        for b in mt.batches { total += b.row_count.to_i64() }
+        let sch = Schema.new([ColumnSpec.new("count", .Int64)])
+        let batch = RowBatch.from_columns([ColumnVector.from_i64([total])])
+        return ExecResult.rows(move sch, [move batch])
+    }
+
+    // SELECT * FROM <table>
+    if up.starts_with("SELECT * FROM ") {
+        let tv: view str = sql[14..sql.len()]
+        let tname = tv.to_owned().trim()
+        let .Some(mt) = mem_lookup_table(st, ctx, tname) else {
+            fail Error.sql_with_state("Catalog Error: Table \"$tname\" does not exist", "42P01")
+        }
+        return ExecResult.rows_typed(mt.arrow_schema, mt.col_schema, mt.batches)
+    }
+
+    // INSERT INTO <table> VALUES (...)
+    if up.starts_with("INSERT INTO ") {
+        let rest_v: view str = sql[12..sql.len()]
+        let rest = rest_v.to_owned().trim()
+        let rest_up = ascii_upper(rest)
+        let .Some(vpos) = (try rest_up.find(" VALUES ")).ok() else {
+            fail Error.sql_with_state("Parser Error: expected VALUES in INSERT", "42601")
+        }
+        let tname_v: view str = rest[0..vpos]
+        let tname = strip_sql_quotes(tname_v.to_owned().trim())
+        let vals_v: view str = rest[(vpos + 8)..rest.len()]
+        let vals_s = vals_v.to_owned().trim()
+        if !(vals_s.starts_with("(") && vals_s.ends_with(")")) {
+            fail Error.sql_with_state("Parser Error: expected parenthesized VALUES tuple", "42601")
+        }
+        let inner_v: view str = vals_s[1..(vals_s.len() - 1)]
+        let elems = split_top_level_commas(inner_v.to_owned())
+
+        let .Some(mt) = mem_lookup_table(st, ctx, tname) else {
+            fail Error.sql_with_state("Catalog Error: Table \"$tname\" does not exist", "42P01")
+        }
+        let row_vals: Vec<Value> = []
+        for e in elems {
+            let (v, _, _) = parse_mem_literal(e)
+            row_vals.push(move v)
+        }
+        let new_batch = RowBatch.from_rows(mt.col_schema.columns.view_of(), [move row_vals])
+        mt.batches.push(move new_batch)
+        let key = mem_table_key(mt.catalog, mt.schema, mt.name)
+        if st.session_txs.get_view(ctx.session_id) is .Some(tx_ref) {
+            let txm = tx_ref.to_owned()
+            txm.insert(move key, move mt)
+            st.session_txs.insert(ctx.session_id.clone(), move txm)
+        } else {
+            st.tables.insert(move key, move mt)
+        }
+        return ExecResult.update(1u64)
+    }
+
+    // SELECT <literal expressions>
+    if up.starts_with("SELECT ") {
+        let pv: view str = sql[7..sql.len()]
+        return mem_exec_select_literals(pv.to_owned())
+    }
+
+    fail Error.sql_with_state("Parser Error: unsupported SQL statement '$sql'", "42601")
+}
+
+priv fn mem_prepare(st: MemoryBackendState, ctx: SessionContext, raw_sql: str) -> PrepareInfo fails { Error } {
+    let sql = raw_sql.trim()
+    let up = ascii_upper(sql)
+    if up.contains("SYNTAX_ERROR") {
+        fail Error.sql_with_state("Parser Error: syntax error near SYNTAX_ERROR", "42601")
+    }
+    let b: [u8] = sql
+    let n = b.len()
+    let q_count: u64 = 0
+    let max_num: u64 = 0
+    let named: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == '\'' {
+            i += 1
+            while i < n {
+                if b[i] == '\'' {
+                    i += 1
+                    if i < n && b[i] == '\'' { i += 1 } else { break }
+                } else { i += 1 }
+            }
+            continue
+        }
+        if c == '?' {
+            q_count += 1
+            i += 1
+            continue
+        }
+        if c == '$' && i + 1 < n {
+            if b[i + 1] >= '0' && b[i + 1] <= '9' {
+                let s = i + 1
+                let j = s
+                while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
+                let nv: view str = sql[s..j]
+                let v = (try std.num.parse_u64(nv.to_owned())).ok() ?? 0
+                if v > max_num { max_num = v }
+                i = j
+                continue
+            } else if (b[i + 1] >= 'a' && b[i + 1] <= 'z') || (b[i + 1] >= 'A' && b[i + 1] <= 'Z') || b[i + 1] == '_' {
+                let s = i + 1
+                let j = s
+                while j < n && ((b[j] >= 'a' && b[j] <= 'z') || (b[j] >= 'A' && b[j] <= 'Z')
+                    || (b[j] >= '0' && b[j] <= '9') || b[j] == '_')
+                {
+                    j += 1
+                }
+                let nv: view str = sql[s..j]
+                let nm = nv.to_owned()
+                if !named.contains(nm) { named.push(move nm) }
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+
+    let pfields: Vec<arrow.Field> = []
+    let pnames: Vec<str> = []
+    if !named.is_empty() {
+        for nm in named {
+            pnames.push(nm.clone())
+            pfields.push(arrow.Field.new(nm, arrow.DataType.Utf8, true))
+        }
+    } else {
+        let total = std.num.max(q_count, max_num)
+        for p in 1..=total {
+            let nm = "$$${p}"
+            pnames.push(nm.clone())
+            pfields.push(arrow.Field.new(nm, arrow.DataType.Int64, true))
+        }
+    }
+
+    let is_select = up.starts_with("SELECT ")
+    let result_kind: Option<ResultKind> = if is_select { .Some(.Rows) } else { .Some(.Update) }
+    let result_schema: Option<arrow.Schema> = if up.starts_with("SELECT * FROM ") {
+        let tv: view str = sql[14..sql.len()]
+        match mem_lookup_table(st, ctx, tv.to_owned().trim()) {
+            .Some(mt) => .Some(mt.arrow_schema)
+            .None => .None
+        }
+    } else if is_select {
+        .Some(arrow.Schema.new([arrow.Field.new("col_0", arrow.DataType.Int64, true)]))
+    } else {
+        .None
+    }
+
+    PrepareInfo {
+        parameter_schema: arrow.Schema.new(move pfields)
+        param_names: move pnames
+        result_kind
+        result_schema: move result_schema
+    }
+}
+
+priv fn mem_ingest(
+    mut st: MemoryBackendState,
+    ctx: SessionContext,
+    target: IngestTarget,
+    aschema: arrow.Schema,
+    dschema: Schema,
+    batches: [RowBatch],
+) -> u64 fails { Error } {
+    let eff_cat = if target.catalog.is_empty() { ctx.catalog.clone() } else { target.catalog.clone() }
+    let eff_sch = if target.schema.is_empty() { ctx.schema.clone() } else { target.schema.clone() }
+    let key = if target.temporary {
+        ascii_upper(target.table.trim())
+    } else {
+        mem_table_key(eff_cat, eff_sch, target.table)
+    }
+
+    let use_tx = !target.temporary && st.session_txs.contains(ctx.session_id)
+    let existing_opt: Option<MemoryTable> = if target.temporary {
+        if st.session_temps.get_view(ctx.session_id) is .Some(tm) {
+            match tm.get_view(key) { .Some(t) => .Some(t.to_owned()), .None => .None }
+        } else { .None }
+    } else if use_tx {
+        if st.session_txs.get_view(ctx.session_id) is .Some(txm) {
+            match txm.get_view(key) { .Some(t) => .Some(t.to_owned()), .None => .None }
+        } else { .None }
+    } else {
+        match st.tables.get_view(key) { .Some(t) => .Some(t.to_owned()), .None => .None }
+    }
+
+    let exists = existing_opt.is_some()
+    if target.mode is .Create && exists {
+        fail Error.sql_with_state("Catalog Error: Table with name \"${target.table}\" already exists!", "42P07")
+    }
+    if target.mode is .Append && !exists {
+        fail Error.sql_with_state("Catalog Error: Table with name \"${target.table}\" does not exist!", "42P01")
+    }
+
+    let should_create = (target.mode is .Create) || (target.mode is .Replace) || !exists
+    let total_rows: u64 = 0
+    for b in batches { total_rows += b.row_count }
+
+    if should_create {
+        let out_batches: Vec<RowBatch> = []
+        for b in batches {
+            let parts = b.chunkify(STANDARD_VECTOR_SIZE)
+            for p in parts { out_batches.push(p.clone()) }
+        }
+        let cat_name = if target.temporary { "temp" } else { eff_cat }
+        let sch_name = if target.temporary { "main" } else { eff_sch }
+        let ts = TableSchema {
+            catalog: cat_name.clone()
+            schema: sch_name.clone()
+            table: target.table.clone()
+            columns: dschema.columns.clone()
+        }
+        let mt = MemoryTable {
+            catalog: move cat_name
+            schema: move sch_name
+            name: target.table.clone()
+            table_type: if target.temporary { "LOCAL TEMPORARY" } else { "BASE TABLE" }
+            table_schema: move ts
+            arrow_schema: aschema.clone()
+            col_schema: dschema.clone()
+            batches: move out_batches
+        }
+        if target.temporary {
+            let tm = match st.session_temps.remove(ctx.session_id) {
+                .Some(m) => move m
+                .None => Map.new()
+            }
+            tm.insert(move key, move mt)
+            st.session_temps.insert(ctx.session_id.clone(), move tm)
+        } else if use_tx {
+            if st.session_txs.remove(ctx.session_id) is .Some(txm) {
+                txm.insert(move key, move mt)
+                st.session_txs.insert(ctx.session_id.clone(), move txm)
+            }
+        } else {
+            st.tables.insert(move key, move mt)
+        }
+        return total_rows
+    }
+
+    // Append into existing table: bind strictly by column name (spec §8.1).
+    let .Some(existing) = existing_opt else {
+        fail Error.sql_with_state("Catalog Error: Table with name \"${target.table}\" does not exist!", "42P01")
+    }
+    let tgt_schema = existing.col_schema
+    let upload_to_tgt: Vec<u64> = Vec.with_capacity(dschema.len())
+    for ui in 0..dschema.len() {
+        let uname = dschema.columns[ui].name
+        let .Some(ti) = tgt_schema.find_column(uname) else {
+            fail Error.sql("Binder Error: Table \"${target.table}\" does not have a column with name \"$uname\"")
+        }
+        upload_to_tgt.push(ti)
+    }
+    let tgt_to_upload: Vec<Option<u64>> = Vec.with_capacity(tgt_schema.len())
+    for _ in 0..tgt_schema.len() { tgt_to_upload.push(.None) }
+    for ui in 0..upload_to_tgt.len() {
+        tgt_to_upload[upload_to_tgt[ui]] = .Some(ui)
+    }
+
+    let aligned: Vec<RowBatch> = []
+    for src in batches {
+        if src.row_count == 0 { continue }
+        let out_cols: Vec<ColumnVector> = Vec.with_capacity(tgt_schema.len())
+        for ti in 0..tgt_schema.len() {
+            let tcol = tgt_schema.columns[ti]
+            let is_nn = !tcol.nullable
+            let col_vec = match tgt_to_upload[ti] {
+                .Some(ui) => {
+                    let scol = src.columns[ui]
+                    if scol.ty == tcol.ty {
+                        scol.clone()
+                    } else {
+                        let cv = ColumnVector.with_capacity(tcol.ty, src.row_count)
+                        for r in 0..src.row_count {
+                            let v = scol.get_value(r)
+                            if v is .Varchar(sv) {
+                                let ok_conv = match tcol.ty {
+                                    .Int64 => {
+                                        let pi: Option<i64> = try std.num.parse_i64(sv.trim())
+                                        pi.is_some()
+                                    }
+                                    .Float64 => {
+                                        let pf: Option<f64> = try std.num.parse_f64(sv.trim())
+                                        pf.is_some()
+                                    }
+                                    .Bool => {
+                                        let lv = ascii_lower(sv.trim())
+                                        lv == "true" || lv == "false" || lv == "1" || lv == "0" || lv == "t" || lv == "f"
+                                    }
+                                    _ => true
+                                }
+                                if !ok_conv {
+                                    fail Error.exec("Conversion Error: Could not convert string '$sv' to column '${tcol.name}'")
+                                }
+                            }
+                            cv.push_value(v)
+                        }
+                        move cv
+                    }
+                }
+                .None => {
+                    let col_up = ascii_upper(tcol.name)
+                    let def_val: Value = match existing.defaults.get_view(col_up) {
+                        .Some(dv) => dv.to_owned()
+                        .None => .Null
+                    }
+                    let cv = ColumnVector.with_capacity(tcol.ty, src.row_count)
+                    for _ in 0..src.row_count { cv.push_value(def_val) }
+                    move cv
+                }
+            }
+            if is_nn && col_vec.validity.count_valid(col_vec.len) < col_vec.len {
+                fail Error.exec_with_state(
+                    "Constraint Error: NOT NULL constraint failed: ${target.table}.${tcol.name}",
+                    "23502",
+                )
+            }
+            out_cols.push(move col_vec)
+        }
+        let ch = RowBatch.from_columns(move out_cols)
+        let parts = ch.chunkify(STANDARD_VECTOR_SIZE)
+        for p in parts { aligned.push(p.clone()) }
+    }
+
+    for ch in aligned { existing.batches.push(ch.clone()) }
+    if target.temporary {
+        let tm = match st.session_temps.remove(ctx.session_id) {
+            .Some(m) => move m
+            .None => Map.new()
+        }
+        tm.insert(move key, move existing)
+        st.session_temps.insert(ctx.session_id.clone(), move tm)
+    } else if use_tx {
+        if st.session_txs.remove(ctx.session_id) is .Some(txm) {
+            txm.insert(move key, move existing)
+            st.session_txs.insert(ctx.session_id.clone(), move txm)
+        }
+    } else {
+        st.tables.insert(move key, move existing)
+    }
+    total_rows
+}
+
+/// Thread-safe in-memory `SqlBackend` layer for tests, prototypes, and embedded servers.
+pub layer SqlBackend.Memory(
+    move inner: std.sync.Shared<std.sync.Mutex<MemoryBackendState>>,
+): SqlBackend {
+    fn server_info() -> ServerInfo {
+        std.sync.Shared.with_mutex<MemoryBackendState, ServerInfo>(inner, { mut st =>
+            st.server_info.clone()
+        })
+    }
+
+    fn open_session(ctx: SessionContext) fails { Error } {
+        let _ = std.sync.Shared.with_mutex<MemoryBackendState, ()>(inner, { mut st =>
+            if ctx.tx_state is .Open {
+                st.session_txs.insert(ctx.session_id.clone(), st.tables.clone())
+            }
+        })
+    }
+
+    fn close_session(session_id: str) {
+        std.sync.Shared.with_mutex<MemoryBackendState, ()>(inner, { mut st =>
+            let _ = st.session_temps.remove(session_id)
+            let _ = st.session_txs.remove(session_id)
+        })
+    }
+
+    fn validate_catalog(session_id: str, catalog: str) -> bool {
+        let _ = session_id
+        std.sync.Shared.with_mutex<MemoryBackendState, bool>(inner, { mut st =>
+            let want = ascii_lower(catalog.trim())
+            if want == "temp" { return true }
+            for c in st.catalogs {
+                if ascii_lower(c) == want { return true }
+            }
+            false
+        })
+    }
+
+    fn validate_schema(session_id: str, catalog: str, schema: str) -> bool {
+        let _ = session_id
+        std.sync.Shared.with_mutex<MemoryBackendState, bool>(inner, { mut st =>
+            let want_c = ascii_lower(catalog.trim())
+            let want_s = ascii_lower(schema.trim())
+            if want_s == "main" { return true }
+            for s in st.schemas {
+                if ascii_lower(s.catalog_name ?? "") == want_c && ascii_lower(s.db_schema_name) == want_s {
+                    return true
+                }
+            }
+            false
+        })
+    }
+
+    fn execute(
+        ctx: SessionContext,
+        sql: str,
+        is_async: bool,
+        timeout_ms: Option<u64>,
+    ) -> ExecResult fails { Error } {
+        let _ = timeout_ms
+        let res = std.sync.Shared.with_mutex<MemoryBackendState, Result<ExecResult, Error>>(inner, { mut st =>
+            try mem_execute(mut st, ctx, sql, is_async)
+        })
+        match move res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+
+    fn prepare(ctx: SessionContext, sql: str) -> PrepareInfo fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryBackendState, Result<PrepareInfo, Error>>(inner, { mut st =>
+            try mem_prepare(st, ctx, sql)
+        })
+        match move res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+
+    fn begin_tx(ctx: SessionContext) fails { Error } {
+        std.sync.Shared.with_mutex<MemoryBackendState, ()>(inner, { mut st =>
+            st.session_txs.insert(ctx.session_id.clone(), st.tables.clone())
+        })
+    }
+
+    fn commit_tx(ctx: SessionContext) fails { Error } {
+        std.sync.Shared.with_mutex<MemoryBackendState, ()>(inner, { mut st =>
+            if st.session_txs.remove(ctx.session_id) is .Some(txm) {
+                st.tables = move txm
+            }
+        })
+    }
+
+    fn rollback_tx(ctx: SessionContext) fails { Error } {
+        std.sync.Shared.with_mutex<MemoryBackendState, ()>(inner, { mut st =>
+            let _ = st.session_txs.remove(ctx.session_id)
+        })
+    }
+
+    fn cancel_statement(session_id: str, statement_id: str) {
+        let _ = session_id
+        std.sync.Shared.with_mutex<MemoryBackendState, ()>(inner, { mut st =>
+            st.cancelled_ids.push(statement_id.clone())
+        })
+    }
+
+    fn ingest(
+        ctx: SessionContext,
+        target: IngestTarget,
+        arrow_schema: arrow.Schema,
+        schema: Schema,
+        batches: [RowBatch],
+    ) -> u64 fails { Error } {
+        let res = std.sync.Shared.with_mutex<MemoryBackendState, Result<u64, Error>>(inner, { mut st =>
+            try mem_ingest(mut st, ctx, target, arrow_schema, schema, batches)
+        })
+        match move res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+
+    fn list_catalogs(ctx: SessionContext) -> Vec<str> {
+        std.sync.Shared.with_mutex<MemoryBackendState, Vec<str>>(inner, { mut st =>
+            let out = st.catalogs.clone()
+            if st.session_temps.get_view(ctx.session_id) is .Some(tm) && !tm.is_empty() && !out.contains("temp") {
+                out.push("temp")
+            }
+            out.sort()
+            out
+        })
+    }
+
+    fn list_db_schemas(
+        ctx: SessionContext,
+        catalog: Option<str>,
+        pattern: Option<str>,
+    ) -> Vec<DbSchemaInfo> {
+        let _ = ctx
+        std.sync.Shared.with_mutex<MemoryBackendState, Vec<DbSchemaInfo>>(inner, { mut st =>
+            let out: Vec<DbSchemaInfo> = []
+            for s in st.schemas {
+                if catalog is .Some(cf) && !cf.is_empty()
+                    && ascii_lower(s.catalog_name ?? "") != ascii_lower(cf)
+                {
+                    continue
+                }
+                if pattern is .Some(sp) && !sp.is_empty() && !sql_like_match(sp, s.db_schema_name) {
+                    continue
+                }
+                out.push(s.clone())
+            }
+            out
+        })
+    }
+
+    fn list_tables(
+        ctx: SessionContext,
+        catalog: Option<str>,
+        schema_pattern: Option<str>,
+        table_pattern: Option<str>,
+        table_types: Option<Vec<str>>,
+        include_schema: bool,
+    ) -> Vec<CatalogObject> {
+        std.sync.Shared.with_mutex<MemoryBackendState, Vec<CatalogObject>>(inner, { mut st =>
+            let out: Vec<CatalogObject> = []
+            let active: Map<str, MemoryTable> = match st.session_txs.get_view(ctx.session_id) {
+                .Some(txm) => txm.to_owned()
+                .None => st.tables.clone()
+            }
+            let ks = active.keys_view()
+            for i in 0..ks.len() {
+                let .Some(mt) = active.get_view(ks[i]) else { continue }
+                if catalog is .Some(cf) && !cf.is_empty() && ascii_lower(mt.catalog) != ascii_lower(cf) { continue }
+                if schema_pattern is .Some(sp) && !sp.is_empty() && !sql_like_match(sp, mt.schema) { continue }
+                if table_pattern is .Some(tp) && !tp.is_empty() && !sql_like_match(tp, mt.name) { continue }
+                if table_types is .Some(tf) && !tf.contains(mt.table_type) { continue }
+                out.push(CatalogObject {
+                    catalog_name: .Some(mt.catalog.clone())
+                    db_schema_name: .Some(mt.schema.clone())
+                    table_name: mt.name.clone()
+                    table_type: mt.table_type.clone()
+                    table_schema: if include_schema { .Some(mt.table_schema.clone()) } else { .None }
+                })
+            }
+            if st.session_temps.get_view(ctx.session_id) is .Some(tm) {
+                let tks = tm.keys_view()
+                for i in 0..tks.len() {
+                    let .Some(mt) = tm.get_view(tks[i]) else { continue }
+                    if catalog is .Some(cf) && !cf.is_empty() && ascii_lower(mt.catalog) != ascii_lower(cf) { continue }
+                    if schema_pattern is .Some(sp) && !sp.is_empty() && !sql_like_match(sp, mt.schema) { continue }
+                    if table_pattern is .Some(tp) && !tp.is_empty() && !sql_like_match(tp, mt.name) { continue }
+                    if table_types is .Some(tf) && !tf.contains(mt.table_type) { continue }
+                    out.push(CatalogObject {
+                        catalog_name: .Some(mt.catalog.clone())
+                        db_schema_name: .Some(mt.schema.clone())
+                        table_name: mt.name.clone()
+                        table_type: mt.table_type.clone()
+                        table_schema: if include_schema { .Some(mt.table_schema.clone()) } else { .None }
+                    })
+                }
+            }
+            out
+        })
+    }
+
+    fn list_primary_keys(
+        ctx: SessionContext,
+        catalog: Option<str>,
+        db_schema: Option<str>,
+        table: Option<str>,
+    ) -> Vec<PrimaryKeyRow> {
+        let _ = ctx
+        std.sync.Shared.with_mutex<MemoryBackendState, Vec<PrimaryKeyRow>>(inner, { mut st =>
+            let out: Vec<PrimaryKeyRow> = []
+            for pk in st.primary_keys {
+                if catalog is .Some(cf) && !cf.is_empty()
+                    && ascii_lower(pk.catalog_name ?? "") != ascii_lower(cf)
+                {
+                    continue
+                }
+                if db_schema is .Some(sf) && !sf.is_empty()
+                    && ascii_lower(pk.db_schema_name ?? "") != ascii_lower(sf)
+                {
+                    continue
+                }
+                if table is .Some(tf) && !tf.is_empty() && ascii_lower(pk.table_name) != ascii_lower(tf) {
+                    continue
+                }
+                out.push(pk.clone())
+            }
+            out
+        })
+    }
+
+    fn list_imported_keys(
+        ctx: SessionContext,
+        catalog: Option<str>,
+        db_schema: Option<str>,
+        table: Option<str>,
+    ) -> Vec<ForeignKeyRow> {
+        let _ = ctx
+        std.sync.Shared.with_mutex<MemoryBackendState, Vec<ForeignKeyRow>>(inner, { mut st =>
+            let out: Vec<ForeignKeyRow> = []
+            for fk in st.foreign_keys {
+                if catalog is .Some(cf) && !cf.is_empty()
+                    && ascii_lower(fk.fk_catalog_name ?? "") != ascii_lower(cf)
+                {
+                    continue
+                }
+                if db_schema is .Some(sf) && !sf.is_empty()
+                    && ascii_lower(fk.fk_db_schema_name ?? "") != ascii_lower(sf)
+                {
+                    continue
+                }
+                if table is .Some(tf) && !tf.is_empty() && ascii_lower(fk.fk_table_name) != ascii_lower(tf) {
+                    continue
+                }
+                out.push(fk.clone())
+            }
+            out
+        })
+    }
+
+    fn list_exported_keys(
+        ctx: SessionContext,
+        catalog: Option<str>,
+        db_schema: Option<str>,
+        table: str,
+    ) -> Vec<ForeignKeyRow> {
+        let _ = ctx
+        std.sync.Shared.with_mutex<MemoryBackendState, Vec<ForeignKeyRow>>(inner, { mut st =>
+            let out: Vec<ForeignKeyRow> = []
+            for fk in st.foreign_keys {
+                if catalog is .Some(cf) && !cf.is_empty()
+                    && ascii_lower(fk.pk_catalog_name ?? "") != ascii_lower(cf)
+                {
+                    continue
+                }
+                if db_schema is .Some(sf) && !sf.is_empty()
+                    && ascii_lower(fk.pk_db_schema_name ?? "") != ascii_lower(sf)
+                {
+                    continue
+                }
+                if ascii_lower(fk.pk_table_name) != ascii_lower(table) { continue }
+                out.push(fk.clone())
+            }
+            out
+        })
+    }
+
+    fn list_cross_reference(
+        ctx: SessionContext,
+        pk_catalog: Option<str>,
+        pk_db_schema: Option<str>,
+        pk_table: str,
+        fk_catalog: Option<str>,
+        fk_db_schema: Option<str>,
+        fk_table: str,
+    ) -> Vec<ForeignKeyRow> {
+        let _ = ctx
+        std.sync.Shared.with_mutex<MemoryBackendState, Vec<ForeignKeyRow>>(inner, { mut st =>
+            let out: Vec<ForeignKeyRow> = []
+            for fk in st.foreign_keys {
+                if pk_catalog is .Some(v) && !v.is_empty()
+                    && ascii_lower(fk.pk_catalog_name ?? "") != ascii_lower(v)
+                {
+                    continue
+                }
+                if pk_db_schema is .Some(v) && !v.is_empty()
+                    && ascii_lower(fk.pk_db_schema_name ?? "") != ascii_lower(v)
+                {
+                    continue
+                }
+                if ascii_lower(fk.pk_table_name) != ascii_lower(pk_table) { continue }
+                if fk_catalog is .Some(v) && !v.is_empty()
+                    && ascii_lower(fk.fk_catalog_name ?? "") != ascii_lower(v)
+                {
+                    continue
+                }
+                if fk_db_schema is .Some(v) && !v.is_empty()
+                    && ascii_lower(fk.fk_db_schema_name ?? "") != ascii_lower(v)
+                {
+                    continue
+                }
+                if ascii_lower(fk.fk_table_name) != ascii_lower(fk_table) { continue }
+                out.push(fk.clone())
+            }
+            out
+        })
+    }
+}

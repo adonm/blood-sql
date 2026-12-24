@@ -1,0 +1,8 @@
+/// `quack_wire`: pure-Blood DuckDB Quack v3 binary wire protocol codec.
+/// Zero dependencies, zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "quack_wire"
+    version: "0.1.0"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

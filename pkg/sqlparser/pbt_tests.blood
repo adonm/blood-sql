@@ -1,0 +1,663 @@
+namespace sqlparser
+
+// ============================================================================
+// Property-Based Tests (`verify.property`)
+// ============================================================================
+
+priv fn draw_ident(mut t: std.Tape) -> str {
+    match t.pick(10) {
+        0 => "a"
+        1 => "b"
+        2 => "id"
+        3 => "val"
+        4 => "grp"
+        5 => "ts"
+        6 => "amount"
+        7 => "name"
+        8 => "flag"
+        _ => "\"col_${t.uint_span(0, 9)}\""
+    }
+}
+
+priv fn draw_table(mut t: std.Tape) -> str {
+    match t.pick(6) {
+        0 => "t0"
+        1 => "t1"
+        2 => "events"
+        3 => "orders"
+        4 => "metrics"
+        _ => "main.items"
+    }
+}
+
+priv fn draw_type_name(mut t: std.Tape) -> str {
+    match t.pick(8) {
+        0 => "BIGINT"
+        1 => "INTEGER"
+        2 => "DOUBLE"
+        3 => "VARCHAR"
+        4 => "BOOLEAN"
+        5 => "DECIMAL(10, 2)"
+        6 => "INT[]"
+        _ => "DATE"
+    }
+}
+
+priv fn draw_literal(mut t: std.Tape) -> str {
+    match t.pick(9) {
+        0 => "NULL"
+        1 => "TRUE"
+        2 => "FALSE"
+        3 => "${t.uint_span(0, 10_000)}"
+        4 => "${t.uint_span(0, 999)}.${t.uint_span(0, 99)}"
+        5 => "'hello'"
+        6 => "'it''s ok'"
+        7 => r"$$dollar text$$"
+        _ => "DATE '2026-01-15'"
+    }
+}
+
+priv fn draw_expr(mut t: std.Tape, depth: u32) -> str {
+    if depth >= 3u32 {
+        return match t.pick(3) {
+            0 => draw_literal(mut t)
+            1 => draw_ident(mut t)
+            _ => "${draw_table(mut t)}.${draw_ident(mut t)}"
+        }
+    }
+    let nd = depth + 1u32
+    match t.pick(14) {
+        0 => draw_literal(mut t)
+        1 => draw_ident(mut t)
+        2 => "(${draw_expr(mut t, nd)})"
+        3 => {
+            let op = match t.pick(4) {
+                0 => "-"
+                1 => "NOT "
+                2 => "~"
+                _ => "+"
+            }
+            "(${op}${draw_expr(mut t, nd)})"
+        }
+        4 => {
+            let op = match t.pick(10) {
+                0 => "+"
+                1 => "-"
+                2 => "*"
+                3 => "/"
+                4 => "%"
+                5 => "||"
+                6 => "AND"
+                7 => "OR"
+                8 => "="
+                _ => ">="
+            }
+            "(${draw_expr(mut t, nd)} $op ${draw_expr(mut t, nd)})"
+        }
+        5 => {
+            let suffix = match t.pick(4) {
+                0 => "IS NULL"
+                1 => "IS NOT NULL"
+                2 => "IS TRUE"
+                _ => "IS NOT FALSE"
+            }
+            "(${draw_expr(mut t, nd)} $suffix)"
+        }
+        6 => "CAST(${draw_expr(mut t, nd)} AS ${draw_type_name(mut t)})"
+        7 => "TRY_CAST(${draw_expr(mut t, nd)} AS ${draw_type_name(mut t)})"
+        8 => "(${draw_expr(mut t, nd)})::${draw_type_name(mut t)}"
+        9 => {
+            let nwhen = t.uint_span(1, 3)
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("CASE")
+            if t.bool() {
+                buf.push_str(" ")
+                buf.push_str(draw_expr(mut t, nd))
+            }
+            for _i in 0..nwhen {
+                buf.push_str(" WHEN ")
+                buf.push_str(draw_expr(mut t, nd))
+                buf.push_str(" THEN ")
+                buf.push_str(draw_expr(mut t, nd))
+            }
+            if t.bool() {
+                buf.push_str(" ELSE ")
+                buf.push_str(draw_expr(mut t, nd))
+            }
+            buf.push_str(" END")
+            buf.to_str() ?? "CASE WHEN TRUE THEN 1 END"
+        }
+        10 => {
+            let neg = if t.bool() { "NOT " } else { "" }
+            "(${draw_expr(mut t, nd)} ${neg}BETWEEN ${draw_expr(mut t, nd)} AND ${draw_expr(mut t, nd)})"
+        }
+        11 => {
+            let neg = if t.bool() { "NOT " } else { "" }
+            "(${draw_expr(mut t, nd)} ${neg}IN (${draw_expr(mut t, nd)}, ${draw_expr(mut t, nd)}))"
+        }
+        12 => {
+            let fname = match t.pick(5) {
+                0 => "coalesce"
+                1 => "abs"
+                2 => "lower"
+                3 => "greatest"
+                _ => "try"
+            }
+            if fname == "abs" || fname == "lower" || fname == "try" {
+                "${fname}(${draw_expr(mut t, nd)})"
+            } else {
+                "${fname}(${draw_expr(mut t, nd)}, ${draw_expr(mut t, nd)})"
+            }
+        }
+        _ => {
+            let kind = t.pick(3)
+            if kind == 0 {
+                "[${draw_expr(mut t, nd)}, ${draw_expr(mut t, nd)}]"
+            } else if kind == 1 {
+                "{'k1': ${draw_expr(mut t, nd)}, 'k2': ${draw_expr(mut t, nd)}}"
+            } else {
+                "(${draw_expr(mut t, nd)})[1:5]"
+            }
+        }
+    }
+}
+
+priv fn draw_window_expr(mut t: std.Tape) -> str {
+    let func = match t.pick(4) {
+        0 => "ROW_NUMBER()"
+        1 => "SUM(val)"
+        2 => "AVG(amount)"
+        _ => "COUNT(*)"
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(func)
+    buf.push_str(" OVER (")
+    let has_part = t.bool()
+    if has_part {
+        buf.push_str("PARTITION BY grp")
+    }
+    let has_ord = t.bool()
+    if has_ord {
+        if has_part { buf.push_str(" ") }
+        buf.push_str("ORDER BY ts")
+        if t.bool() { buf.push_str(" DESC") }
+        if t.bool() { buf.push_str(" NULLS LAST") }
+    }
+    if has_ord && t.bool() {
+        let frame_kind = match t.pick(3) {
+            0 => "ROWS"
+            1 => "RANGE"
+            _ => "GROUPS"
+        }
+        let frame_bounds = match t.pick(4) {
+            0 => "BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+            1 => "BETWEEN 1 PRECEDING AND 1 FOLLOWING"
+            2 => "BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING"
+            _ => "UNBOUNDED PRECEDING"
+        }
+        buf.push_str(" $frame_kind $frame_bounds")
+    }
+    buf.push_str(")")
+    buf.to_str() ?? "ROW_NUMBER() OVER ()"
+}
+
+priv fn draw_token_soup(mut t: std.Tape) -> str {
+    let n = t.uint_span(1, 32)
+    let buf = std.bytes.Bytes.new()
+    for i in 0..n {
+        if i > 0 && t.pick(5) != 0 {
+            buf.push_str(" ")
+        }
+        let tok = match t.pick(44) {
+            0 => "SELECT"
+            1 => "FROM"
+            2 => "WHERE"
+            3 => "WITH"
+            4 => "RECURSIVE"
+            5 => "JOIN"
+            6 => "ASOF"
+            7 => "LEFT"
+            8 => "ON"
+            9 => "USING"
+            10 => "GROUP"
+            11 => "BY"
+            12 => "ALL"
+            13 => "HAVING"
+            14 => "QUALIFY"
+            15 => "ORDER"
+            16 => "LIMIT"
+            17 => "OFFSET"
+            18 => "OVER"
+            19 => "PARTITION"
+            20 => "WINDOW"
+            21 => "CASE"
+            22 => "WHEN"
+            23 => "THEN"
+            24 => "ELSE"
+            25 => "END"
+            26 => "MATCH_RECOGNIZE"
+            27 => "MERGE"
+            28 => "INTO"
+            29 => "CREATE"
+            30 => "SECRET"
+            31 => "VIEW"
+            32 => "COLUMNS"
+            33 => "UNPACK"
+            34 => "("
+            35 => ")"
+            36 => "["
+            37 => "]"
+            38 => "{"
+            39 => "}"
+            40 => ","
+            41 => ";"
+            42 => "::"
+            _ => match t.pick(12) {
+                0 => "*"
+                1 => "+"
+                2 => "-"
+                3 => "/"
+                4 => "//"
+                5 => "->"
+                6 => "->>"
+                7 => "=>"
+                8 => ":="
+                9 => "'str'"
+                10 => "42"
+                _ => "x"
+            }
+        }
+        buf.push_str(tok)
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn mutate_sql_str(mut t: std.Tape, seed_sql: str) -> str {
+    let b: [u8] = seed_sql
+    let n = b.len()
+    if n == 0 { return "" }
+    let out = std.bytes.Bytes.with_capacity(n + 8)
+    let mode = t.pick(4)
+    if mode == 0 {
+        // Prefix truncation on a valid UTF-8 boundary
+        let cut = seed_sql.floor_char_boundary(t.uint_span(0, n))
+        let v: view str = seed_sql[0..cut]
+        return v.to_owned()
+    } else if mode == 1 {
+        // Suffix slice on a valid UTF-8 boundary
+        let cut = seed_sql.floor_char_boundary(t.uint_span(0, n))
+        let v: view str = seed_sql[cut..n]
+        return v.to_owned()
+    } else if mode == 2 {
+        // Splice a random ASCII chunk inside the query
+        let cut = seed_sql.floor_char_boundary(t.uint_span(0, n))
+        let p1: view str = seed_sql[0..cut]
+        let p2: view str = seed_sql[cut..n]
+        out.push_str(p1.to_owned())
+        out.push_str(t.ascii(16))
+        out.push_str(p2.to_owned())
+        return out.to_str() ?? ""
+    } else {
+        // Replace 1..=3 ASCII bytes while preserving UTF-8 validity
+        let buf: Vec<u8> = std.bytes.of_str(seed_sql)
+        let edits = t.uint_span(1, 3)
+        for _e in 0..edits {
+            let idx = t.pick(buf.len())
+            if buf[idx] < 0x80u8 {
+                buf[idx] = t.uint_span(32, 126).to_u8()
+            }
+        }
+        return (try std.text.from_utf8(buf)).ok() ?? ""
+    }
+}
+
+test "pbt lexer total safety and token offset monotonicity on arbitrary utf8" {
+    verify.property(name: "sqlparser_lexer_fuzz", seed: 0x5351_4C01u64, trials: 400) { mut t =>
+        let src = match t.pick(4) {
+            0 => t.utf8(120)
+            1 => t.ascii(160)
+            2 => draw_token_soup(mut t)
+            _ => {
+                // Mix quotes, comments, dollar-tags, numbers, and escapes
+                let p = match t.pick(6) {
+                    0 => "/* nested /* comment */ "
+                    1 => "-- line comment\n"
+                    2 => r"$tag$ body "
+                    3 => "E'\\n\\x41"
+                    4 => "0xDEAD_BEEF 1_000.5e-3 "
+                    _ => "\"quoted \"\" ident\" "
+                }
+                "${p}${t.ascii(48)}"
+            }
+        }
+        t.show("src_len", src.len())
+        let res = try tokenize(src)
+        match res {
+            .Ok(toks) => {
+                if toks.is_empty() { return false }
+                let last = toks[toks.len() - 1]
+                if last.kind != .Eof || last.offset != src.len() { return false }
+                let prev_off: u64 = 0
+                for i in 0..toks.len() {
+                    let off = toks[i].offset
+                    if off < prev_off || off > src.len() { return false }
+                    prev_off = off
+                }
+                true
+            }
+            .Err(err) => !ParseError.format(err).is_empty()
+        }
+    }
+}
+
+test "pbt parser total safety fuzzing on arbitrary utf8 soup and mutated sql" {
+    let corpus: Vec<str> = [
+        "WITH RECURSIVE c AS MATERIALIZED (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT * FROM c",
+        "FROM events SELECT * EXCLUDE (raw) REPLACE (val * 2 AS val), COLUMNS('metric_.*') WHERE id > 0 GROUP BY ALL",
+        "SELECT id, SUM(val) OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM events QUALIFY ROW_NUMBER() OVER (ORDER BY ts) = 1",
+        "SELECT * FROM ticker MATCH_RECOGNIZE (PARTITION BY sym ORDER BY ts MEASURES FIRST(a.price) AS p ALL ROWS PER MATCH WITH UNMATCHED ROWS AFTER MATCH SKIP PAST LAST ROW PATTERN (a b+) SUBSET u = (a, b) DEFINE a AS price > 10, b AS price < PREV(price))",
+        "MERGE INTO dst AS d USING src AS s ON d.id = s.id WHEN MATCHED AND s.v > 0 THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT BY NAME RETURNING *",
+        "CREATE RECURSIVE VIEW nums(n) AS SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 10",
+        "CREATE OR REPLACE PERSISTENT SECRET s3_prod (TYPE s3, KEY_ID 'k', SECRET 's', REGION 'us-east-1')",
+        "SELECT UNPACK(COLUMNS('a.*')), list_transform([1, 2, 3], x -> x * 2), s[1:10:2] FROM t",
+        "COPY (SELECT a: col0, b: col1, FROM VALUES (1, 'x'), (2, 'y') AS v(col0, col1)) TO 'out.parquet' (FORMAT PARQUET, COMPRESSION ZSTD)",
+        "PIVOT sales ON quarter USING sum(amount) GROUP BY dept",
+    ]
+
+    verify.property(name: "sqlparser_parser_fuzz", seed: 0x5351_4C02u64, trials: 400) { mut t =>
+        let src = match t.pick(5) {
+            0 => t.utf8(120)
+            1 => t.ascii(160)
+            2 => draw_token_soup(mut t)
+            3 => mutate_sql_str(mut t, corpus[t.pick(corpus.len())])
+            _ => "${mutate_sql_str(mut t, corpus[t.pick(corpus.len())])}; ${draw_token_soup(mut t)}"
+        }
+        t.show("src_len", src.len())
+
+        let r_stmt = try parse_sql(src)
+        if r_stmt is .Err(e) && ParseError.format(e).is_empty() { return false }
+
+        let r_script = try parse_script(src)
+        if r_script is .Err(e) && ParseError.format(e).is_empty() { return false }
+
+        let r_expr = try parse_expr_sql(src)
+        if r_expr is .Err(e) && ParseError.format(e).is_empty() { return false }
+
+        true
+    }
+}
+
+test "pbt generated sql expressions parse deterministically with valid arena handles" {
+    verify.property(name: "sqlparser_expr_gen", seed: 0x5351_4C03u64, trials: 250) { mut t =>
+        let expr_sql = draw_expr(mut t, 0u32)
+        t.show("expr_sql", expr_sql)
+
+        let r1 = try parse_expr_sql(expr_sql)
+        let .Ok((a1, e1)) = move r1 else { return false }
+        if e1.raw.to_u64() >= a1.exprs.len() { return false }
+
+        let r2 = try parse_expr_sql(expr_sql)
+        let .Ok((a2, e2)) = move r2 else { return false }
+        if e1 != e2 || a1 != a2 { return false }
+
+        // Every valid expression must also parse as a SELECT projection
+        let q_res = try parse_sql("SELECT $expr_sql AS expr_out FROM t0")
+        let .Ok(ps) = move q_res else { return false }
+        match ps.stmt {
+            .Query(qid) => {
+                if qid.raw.to_u64() >= ps.arena.queries.len() { return false }
+                match ps.arena.queries[qid.raw.to_u64()] {
+                    .Select(sel) => sel.items.len() == 1 && sel.items[0].alias == "expr_out"
+                    _ => false
+                }
+            }
+            _ => false
+        }
+    }
+}
+
+test "pbt generated select cte join window case queries parse with structural invariants" {
+    verify.property(name: "sqlparser_query_gen", seed: 0x5351_4C04u64, trials: 200) { mut t =>
+        let buf = std.bytes.Bytes.new()
+
+        // 0..=2 CTEs
+        let n_ctes = t.uint_span(0, 2)
+        if n_ctes > 0 {
+            buf.push_str("WITH ")
+            if t.bool() { buf.push_str("RECURSIVE ") }
+            for i in 0..n_ctes {
+                if i > 0 { buf.push_str(", ") }
+                buf.push_str("cte_$i AS ")
+                match t.pick(3) {
+                    0 => buf.push_str("MATERIALIZED ")
+                    1 => buf.push_str("NOT MATERIALIZED ")
+                    _ => {}
+                }
+                buf.push_str("(SELECT id, grp, val, ts, amount FROM t0 WHERE id > $i)")
+            }
+            buf.push_str(" ")
+        }
+
+        buf.push_str("SELECT ")
+        let is_distinct = t.bool()
+        if is_distinct { buf.push_str("DISTINCT ") }
+
+        let n_items = t.uint_span(1, 4)
+        for i in 0..n_items {
+            if i > 0 { buf.push_str(", ") }
+            let item = match t.pick(3) {
+                0 => draw_expr(mut t, 1u32)
+                1 => draw_window_expr(mut t)
+                _ => "CASE WHEN val > 0 THEN val ELSE 0 END"
+            }
+            buf.push_str("$item AS c_$i")
+        }
+
+        // FROM + 0..=2 joins
+        let base_tbl = if n_ctes > 0 { "cte_0" } else { draw_table(mut t) }
+        buf.push_str(" FROM $base_tbl AS b0")
+        let n_joins = t.uint_span(0, 2)
+        for j in 0..n_joins {
+            let jtbl = draw_table(mut t)
+            let jalias = "j_${j + 1}"
+            match t.pick(7) {
+                0 => buf.push_str(" INNER JOIN $jtbl AS $jalias ON b0.id = $jalias.id")
+                1 => buf.push_str(" LEFT JOIN $jtbl AS $jalias ON b0.id = $jalias.id")
+                2 => buf.push_str(" RIGHT JOIN $jtbl AS $jalias USING (id)")
+                3 => buf.push_str(" FULL OUTER JOIN $jtbl AS $jalias ON b0.id = $jalias.id")
+                4 => buf.push_str(" CROSS JOIN $jtbl AS $jalias")
+                5 => buf.push_str(" SEMI JOIN $jtbl AS $jalias ON b0.id = $jalias.id")
+                _ => buf.push_str(" ASOF LEFT JOIN $jtbl AS $jalias ON b0.id = $jalias.id AND b0.ts >= $jalias.ts")
+            }
+        }
+
+        let has_where = t.bool()
+        if has_where {
+            buf.push_str(" WHERE ")
+            buf.push_str(draw_expr(mut t, 2u32))
+        }
+
+        let group_mode = t.pick(3)
+        if group_mode == 1 {
+            buf.push_str(" GROUP BY ALL")
+        } else if group_mode == 2 {
+            buf.push_str(" GROUP BY grp")
+        }
+
+        let has_having = group_mode != 0 && t.bool()
+        if has_having {
+            buf.push_str(" HAVING count(*) > 0")
+        }
+
+        let has_qualify = t.bool()
+        if has_qualify {
+            buf.push_str(" QUALIFY ROW_NUMBER() OVER (ORDER BY ts) <= 10")
+        }
+
+        let has_order = t.bool()
+        if has_order {
+            buf.push_str(" ORDER BY c_0 DESC NULLS LAST")
+        }
+
+        let has_limit = t.bool()
+        let lim_val = t.uint_span(1, 100)
+        if has_limit {
+            buf.push_str(" LIMIT $lim_val")
+        }
+
+        let sql = buf.to_str() ?? ""
+        t.show("sql", sql)
+
+        let r1 = try parse_sql(sql)
+        let .Ok(ps1) = move r1 else { return false }
+        let r2 = try parse_sql(sql)
+        let .Ok(ps2) = move r2 else { return false }
+        if ps1 != ps2 { return false }
+
+        match ps1.stmt {
+            .Query(qid) => {
+                if qid.raw.to_u64() >= ps1.arena.queries.len() { return false }
+                match ps1.arena.queries[qid.raw.to_u64()] {
+                    .Select(sel) => {
+                        if sel.ctes.len() != n_ctes { return false }
+                        if sel.distinct != is_distinct { return false }
+                        if sel.items.len() != n_items { return false }
+                        if sel.from.is_none() { return false }
+                        if sel.where_expr.is_some() != has_where { return false }
+                        if group_mode == 1 && !sel.group_by_all { return false }
+                        if group_mode == 2 && sel.group_by.len() != 1 { return false }
+                        if sel.having.is_some() != has_having { return false }
+                        if sel.qualify.is_some() != has_qualify { return false }
+                        if has_order && sel.order_by.is_empty() { return false }
+                        if has_limit && sel.limit != .Some(lim_val) { return false }
+                        true
+                    }
+                    _ => false
+                }
+            }
+            _ => false
+        }
+    }
+}
+
+test "pbt deep nesting depth-limit safety with zero stack overflows" {
+    verify.property(name: "sqlparser_deep_nesting", seed: 0x5351_4C05u64, trials: 120) { mut t =>
+        let mode = t.pick(8)
+        let depth = t.uint_span(1, 320)
+        t.show("mode", mode)
+        t.show("depth", depth)
+
+        let buf = std.bytes.Bytes.new()
+        match mode {
+            0 => {
+                // Nested parentheses: `SELECT (((... 1 ...)))`
+                buf.push_str("SELECT ")
+                for _i in 0..depth { buf.push_byte('(') }
+                buf.push_str("1")
+                for _i in 0..depth { buf.push_byte(')') }
+            }
+            1 => {
+                // Nested unary NOT
+                buf.push_str("SELECT ")
+                for _i in 0..depth { buf.push_str("NOT ") }
+                buf.push_str("TRUE")
+            }
+            2 => {
+                // Nested unary minus / plus
+                buf.push_str("SELECT ")
+                for i in 0..depth {
+                    if i % 2 == 0 { buf.push_str("- ") } else { buf.push_str("+ ") }
+                }
+                buf.push_str("1")
+            }
+            3 => {
+                // Nested function calls: `f(f(...(1)...))`
+                buf.push_str("SELECT ")
+                for _i in 0..depth { buf.push_str("f(") }
+                buf.push_str("1")
+                for _i in 0..depth { buf.push_byte(')') }
+            }
+            4 => {
+                // Nested list literals: `[[[...1...]]]`
+                buf.push_str("SELECT ")
+                for _i in 0..depth { buf.push_byte('[') }
+                buf.push_str("1")
+                for _i in 0..depth { buf.push_byte(']') }
+            }
+            5 => {
+                // Nested CASE expressions
+                buf.push_str("SELECT ")
+                for _i in 0..depth { buf.push_str("CASE WHEN TRUE THEN ") }
+                buf.push_str("1")
+                for _i in 0..depth { buf.push_str(" END") }
+            }
+            6 => {
+                // Nested scalar subqueries
+                buf.push_str("SELECT ")
+                for _i in 0..depth { buf.push_str("(SELECT ") }
+                buf.push_str("1")
+                for _i in 0..depth { buf.push_byte(')') }
+            }
+            _ => {
+                // Long binary addition chain (iterative, must handle gracefully)
+                buf.push_str("SELECT 1")
+                for _i in 0..depth { buf.push_str(" + 1") }
+            }
+        }
+        let sql = buf.to_str() ?? ""
+        let res = try parse_sql(sql)
+
+        // Strict recursive forms above depth 200 must reject cleanly via depth limit
+        if mode <= 6 && depth >= 210 {
+            match res {
+                .Err(err) => !ParseError.format(err).is_empty()
+                .Ok(_) => false
+            }
+        } else if mode == 7 {
+            // Iterative binary chain must always parse cleanly
+            res.is_ok()
+        } else {
+            // Shallow/moderate depths either succeed or fail cleanly with ParseError
+            match res {
+                .Ok(_) => true
+                .Err(err) => !ParseError.format(err).is_empty()
+            }
+        }
+    }
+}
+
+test "pbt parse_script statement count invariant with stray semicolons and comments" {
+    let stmts: Vec<str> = [
+        "SELECT 1 + 2 AS a",
+        "FROM events SELECT * EXCLUDE (payload) LIMIT 5",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, name VARCHAR)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+        "DELETE FROM t WHERE id = 1",
+        "UPDATE t SET name = 'c' WHERE id = 2",
+        "CREATE OR REPLACE PERSISTENT SECRET s (TYPE s3, REGION 'us-east-1')",
+        "CREATE RECURSIVE VIEW v(n) AS SELECT 1 UNION ALL SELECT n + 1 FROM v WHERE n < 3",
+        "SET VARIABLE lim = 100",
+        "PRAGMA version",
+        "EXPLAIN SELECT 1",
+    ]
+
+    verify.property(name: "sqlparser_script_count", seed: 0x5351_4C06u64, trials: 150) { mut t =>
+        let count = t.uint_span(1, 5)
+        let buf = std.bytes.Bytes.new()
+        if t.bool() { buf.push_str(";; -- leading comment\n") }
+        for i in 0..count {
+            buf.push_str(stmts[t.pick(stmts.len())])
+            if i + 1 < count || t.bool() {
+                buf.push_str(";")
+                if t.bool() { buf.push_str(" /* sep */ ; ") }
+            }
+        }
+        let script = buf.to_str() ?? ""
+        t.show("count", count)
+        let res = try parse_script(script)
+        match res {
+            .Ok(parsed) => parsed.len() == count
+            .Err(_) => false
+        }
+    }
+}

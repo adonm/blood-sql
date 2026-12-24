@@ -1,0 +1,1488 @@
+namespace chargewire
+
+// ============================================================================
+// Comprehensive Chargewire 1.0 (Spec 2.7.1) Conformance & Rich Arrow IPC Tests
+// ============================================================================
+
+priv fn test_config() -> Config {
+    Config {
+        server_name: "chargewire-test"
+        server_version: "0.1.0"
+        username: "admin"
+        password: "s3:cret_password"
+        no_auth: false
+        allow_basic_auth: true
+        default_catalog: "memory"
+        default_schema: "main"
+        idle_timeout_s: 900u64
+        token_lifetime_s: 3600u64
+        result_retention_s: 3600u64
+        draining: false
+        cors_origin: ""
+    }
+}
+
+priv fn make_req(
+    method: str,
+    path: str,
+    query: str,
+    headers: Vec<(str, str)>,
+    body_str: str,
+) -> HttpRequest {
+    HttpRequest {
+        method: method.clone()
+        path: path.clone()
+        query: query.clone()
+        headers: headers.clone()
+        body: std.bytes.of_str(body_str)
+    }
+}
+
+priv fn make_bin_req(
+    method: str,
+    path: str,
+    query: str,
+    headers: Vec<(str, str)>,
+    move body: Vec<u8>,
+) -> HttpRequest {
+    HttpRequest {
+        method: method.clone()
+        path: path.clone()
+        query: query.clone()
+        headers: headers.clone()
+        body: move body
+    }
+}
+
+priv fn resp_header(resp: HttpResponse, name: str) -> Option<str> {
+    let want = ascii_lower(name)
+    for h in resp.headers {
+        if ascii_lower(h.0) == want {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn assert_common_headers(resp: HttpResponse) {
+    assert resp_header(resp, "X-Content-Type-Options") == .Some("nosniff")
+    let rid = resp_header(resp, "Chargewire-Request-Id") ?? ""
+    assert rid.starts_with("r_") && rid.len() == 34u64
+    assert resp_header(resp, "Cache-Control") == .Some("no-store")
+    if resp.status == 204u16 || resp.status == 304u16 {
+        assert resp.body.is_empty()
+    }
+}
+
+priv fn assert_problem(resp: HttpResponse, status: u16, code: str) {
+    assert_common_headers(resp)
+    assert resp.status == status
+    assert (resp_header(resp, "Content-Type") ?? "").starts_with(MEDIA_PROBLEM)
+    let cur = std.json.Cursor.new(resp.body.view_of())
+    assert (try cur.opt_str("code")).ok() == .Some(.Some(code.clone()))
+    assert (try cur.opt_u64("status")).ok() == .Some(.Some(status.to_u64()))
+    assert (try cur.opt_str("type")).ok() == .Some(.Some("urn:chargewire:error:$code"))
+    let title = ((try cur.opt_str("title")).ok() ?? .None) ?? ""
+    assert !title.is_empty() && title != code
+}
+
+priv fn login_token(
+    mut srv: Server,
+    username: str,
+    password: str,
+) -> str needs { SqlBackend, std.sys.Clock, std.sys.Random } {
+    let body = "{\"grant_type\":\"password\",\"username\":\"$username\",\"password\":\"$password\"}"
+    let resp = srv.handle(make_req("POST", "/chargewire/v1/auth/token", "", [("Content-Type", MEDIA_JSON)], body))
+    assert resp.status == 200u16
+    let cur = std.json.Cursor.new(resp.body.view_of())
+    assert (try cur.opt_str("token_type")).ok() == .Some(.Some("Bearer"))
+    let tok = ((try cur.opt_str("access_token")).ok() ?? .None) ?? ""
+    assert tok.len() >= 32u64
+    tok
+}
+
+priv fn create_session(
+    mut srv: Server,
+    token: str,
+    body: str,
+) -> str needs { SqlBackend, std.sys.Clock, std.sys.Random } {
+    let hdrs: Vec<(str, str)> = if token.is_empty() {
+        [("Content-Type", MEDIA_JSON)]
+    } else {
+        [("Authorization", "Bearer $token"), ("Content-Type", MEDIA_JSON)]
+    }
+    let resp = srv.handle(make_req("POST", "/chargewire/v1/sessions", "", hdrs, body))
+    assert resp.status == 201u16
+    assert_common_headers(resp)
+    let cur = std.json.Cursor.new(resp.body.view_of())
+    let sid = ((try cur.opt_str("session_id")).ok() ?? .None) ?? ""
+    assert sid.starts_with("s_") && sid.len() == 34u64
+    assert (resp_header(resp, "Location") ?? "").ends_with("/chargewire/v1/sessions/$sid")
+    sid
+}
+
+priv fn contains_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() { return true }
+    if haystack.len() < needle.len() { return false }
+    let limit = haystack.len() - needle.len()
+    for i in 0..=limit {
+        let ok = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+// ============================================================================
+// 1. Discovery, Health, Bearer & Basic Auth, CORS, Limits, RFC 9457
+// ============================================================================
+
+test "chargewire discovery health bearer basic auth cors and http limits" {
+    let mem = MemoryBackendHandle.new()
+    defer MemoryBackendHandle.release(move mem)
+    let cfg = test_config()
+    cfg.cors_origin = "https://app.example"
+    cfg.token_lifetime_s = 10u64
+    cfg.max_json_body_bytes = 256u64
+    let srv = Server.new(cfg)
+
+    provide {
+        SqlBackend.Memory(move mem.inner.share()),
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+    } {
+        // Discovery (no auth, exact spec fields)
+        let d = srv.handle(make_req("GET", "/chargewire", "", [("Origin", "https://app.example")], ""))
+        assert d.status == 200u16
+        assert_common_headers(d)
+        assert resp_header(d, "Access-Control-Allow-Origin") == .Some("https://app.example")
+        assert resp_header(d, "Access-Control-Allow-Credentials") == .Some("true")
+        assert resp_header(d, "Vary") == .Some("Origin")
+        let dc = std.json.Cursor.new(d.body.view_of())
+        assert (try dc.opt_str("protocol")).ok() == .Some(.Some("chargewire"))
+
+        // Disallowed CORS origin gets no CORS headers
+        let d_evil = srv.handle(make_req("GET", "/chargewire", "", [("Origin", "https://evil.example")], ""))
+        assert d_evil.status == 200u16
+        assert resp_header(d_evil, "Access-Control-Allow-Origin").is_none()
+
+        // Preflight OPTIONS
+        let opt = srv.handle(make_req("OPTIONS", "/chargewire/v1/auth/token", "", [("Origin", "https://app.example")], ""))
+        assert opt.status == 204u16 && opt.body.is_empty()
+        assert resp_header(opt, "Access-Control-Allow-Origin") == .Some("https://app.example")
+
+        // Health serving & draining
+        let h = srv.handle(make_req("GET", "/chargewire/v1/health", "", [], ""))
+        assert h.status == 200u16
+        assert std.text.from_utf8_lossy(h.body.view_of()) == "{\"status\":\"serving\"}"
+        srv.set_draining(true)
+        let hd = srv.handle(make_req("GET", "/chargewire/v1/health", "", [], ""))
+        assert hd.status == 503u16
+        let hdc = std.json.Cursor.new(hd.body.view_of())
+        assert (try hdc.opt_str("status")).ok() == .Some(.Some("not_serving"))
+        assert (try hdc.opt_str("reason")).ok() == .Some(.Some("draining"))
+        srv.set_draining(false)
+
+        // 404, 405, 501, 413, 431
+        assert_problem(srv.handle(make_req("GET", "/chargewire/v1/nothing", "", [], "")), 404u16, "not_found")
+        assert_problem(srv.handle(make_req("GET", "/chargewire/v1/openapi.json", "", [], "")), 404u16, "not_found")
+        assert_problem(srv.handle(make_req("DELETE", "/chargewire/v1/health", "", [], "")), 405u16, "method_not_allowed")
+        assert_problem(srv.handle(make_req("POST", "/chargewire/v1/auth/oauth/flows", "", [], "{}")), 501u16, "not_implemented")
+
+        let big_body = std.bytes.Bytes.with_capacity(300u64)
+        big_body.resize(300u64, 'x')
+        assert_problem(
+            srv.handle(make_bin_req("POST", "/chargewire/v1/auth/token", "", [], std.bytes.Bytes.into_vec(move big_body))),
+            413u16,
+            "payload_too_large",
+        )
+
+        let huge_hdr = std.bytes.Bytes.with_capacity(70000u64)
+        huge_hdr.resize(70000u64, 'a')
+        let big_h = huge_hdr.to_str() ?? ""
+        assert_problem(srv.handle(make_req("GET", "/chargewire", "", [("X-Pad", big_h)], "")), 431u16, "headers_too_large")
+
+        // Auth grants & errors
+        assert_problem(
+            srv.handle(make_req("POST", "/chargewire/v1/auth/token", "", [], "{\"grant_type\":\"magic\"}")),
+            400u16,
+            "bad_request",
+        )
+        assert_problem(
+            srv.handle(make_req("POST", "/chargewire/v1/auth/token", "", [], "{\"grant_type\":\"client_certificate\"}")),
+            400u16,
+            "unsupported_grant_type",
+        )
+        let bad_pw = srv.handle(make_req("POST", "/chargewire/v1/auth/token", "", [], "{\"grant_type\":\"password\",\"username\":\"admin\",\"password\":\"wrong\"}"))
+        assert_problem(bad_pw, 401u16, "invalid_credentials")
+        assert (try std.json.Cursor.new(bad_pw.body.view_of()).opt_str("detail")).ok()
+            == .Some(.Some("Invalid user name or password"))
+
+        // Basic auth with colon in password succeeds; bad Basic auth returns 401 invalid_credentials
+        let ok_b64 = std.enc.base64_str(std.bytes.of_str("admin:s3:cret_password").view_of(), std.enc.Base64.Standard)
+        let basic_sess = srv.handle(make_req("POST", "/chargewire/v1/sessions", "", [("Authorization", "Basic $ok_b64")], "{}"))
+        assert basic_sess.status == 201u16
+        let bad_b64 = std.enc.base64_str(std.bytes.of_str("admin:nope").view_of(), std.enc.Base64.Standard)
+        assert_problem(
+            srv.handle(make_req("POST", "/chargewire/v1/sessions", "", [("Authorization", "Basic $bad_b64")], "{}")),
+            401u16,
+            "invalid_credentials",
+        )
+
+        // Bearer token login, distinct tokens, forged/cookie rejection, and token_expired reason
+        let t1 = login_token(mut srv, "admin", "s3:cret_password")
+        let t2 = login_token(mut srv, "admin", "s3:cret_password")
+        assert t1 != t2
+        let sid = create_session(mut srv, t1, "{}")
+
+        let forged = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid", "", [("Authorization", "Bearer forged")], ""))
+        assert_problem(forged, 401u16, "invalid_token")
+        assert resp_header(forged, "WWW-Authenticate") == .Some("Bearer")
+        assert match (try std.json.Cursor.new(forged.body.view_of()).get_field("reason")) {
+            .Ok(.None) => true
+            _ => false
+        }
+
+        let cookie_only = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid", "", [("Cookie", "access_token=$t1")], ""))
+        assert_problem(cookie_only, 401u16, "invalid_token")
+
+        assert srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid", "", [("Authorization", "Bearer $t2")], "")).status == 200u16
+
+        std.sys.Clock.Test.advance(std.time.seconds(15))
+        let exp = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid", "", [("Authorization", "Bearer $t1")], ""))
+        assert_problem(exp, 401u16, "invalid_token")
+        assert resp_header(exp, "WWW-Authenticate") == .Some("Bearer")
+        assert (try std.json.Cursor.new(exp.body.view_of()).opt_str("reason")).ok() == .Some(.Some("token_expired"))
+    }
+}
+
+// ============================================================================
+// 2. Sessions, Options, Temp Table Isolation, Transactions & Idle Eviction
+// ============================================================================
+
+test "chargewire sessions options temp isolation transactions and idle eviction" {
+    let mem = MemoryBackendHandle.new()
+    defer MemoryBackendHandle.release(move mem)
+    mem.add_catalog("analytics")
+    mem.add_schema("analytics", "reports")
+    mem.register_table(
+        TableSchema {
+            catalog: "memory"
+            schema: "main"
+            table: "tx_tbl"
+            columns: [ColumnSpec.new("v", .Int64)]
+        },
+        [],
+        Map.new(),
+    )
+
+    let cfg = test_config()
+    cfg.idle_timeout_s = 30u64
+    let srv = Server.new(cfg)
+
+    provide {
+        SqlBackend.Memory(move mem.inner.share()),
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+    } {
+        let tok = login_token(mut srv, "admin", "s3:cret_password")
+        let auth = ("Authorization", "Bearer $tok")
+
+        // Unknown / invalid option validation
+        assert_problem(
+            srv.handle(make_req("POST", "/chargewire/v1/sessions", "", [auth.clone()], "{\"options\":{\"no_such_opt\":1}}")),
+            400u16,
+            "unknown_option",
+        )
+        assert_problem(
+            srv.handle(make_req("POST", "/chargewire/v1/sessions", "", [auth.clone()], "{\"options\":{\"autocommit\":\"maybe\"}}")),
+            400u16,
+            "invalid_option_value",
+        )
+
+        // Order-independent session creation: schema listed BEFORE catalog!
+        let s_ext = create_session(mut srv, tok, "{\"options\":{\"schema\":\"reports\",\"catalog\":\"analytics\"}}")
+        let g_ext = srv.handle(make_req("GET", "/chargewire/v1/sessions/$s_ext", "", [auth.clone()], ""))
+        let g_ext_c = std.json.Cursor.new(g_ext.body.view_of())
+        let g_ext_o = match (try g_ext_c.field("options")) { .Ok(v) => v, .Err(_) => g_ext_c }
+        assert (try g_ext_o.opt_str("catalog")).ok() == .Some(.Some("analytics"))
+        assert (try g_ext_o.opt_str("schema")).ok() == .Some(.Some("reports"))
+
+        let s1 = create_session(mut srv, tok, "{\"options\":{\"session_tag\":{\"app\":\"test\"}}}")
+        let s2 = create_session(mut srv, tok, "{}")
+
+        // Temp table ingested into s1 is visible in s1, NOT in s2!
+        let sc_t = Schema.new([ColumnSpec.new("v", .Int64)])
+        let st_t = (try encode_arrow_stream(sc_t, [RowBatch.from_columns([ColumnVector.from_i64([7])])], "none")).ok() ?? []
+        let r_tmp = srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$s1/ingest", "table=scratch&mode=create&temporary=true", [auth.clone(), ("Content-Type", MEDIA_ARROW)], move st_t))
+        assert r_tmp.status == 200u16
+
+        let q1 = srv.handle(make_req("POST", "/chargewire/v1/sessions/$s1/statements", "", [auth.clone(), ("Accept", MEDIA_ARROW)], "{\"sql\":\"SELECT * FROM scratch\"}"))
+        assert q1.status == 200u16
+        let (_, ch1) = (try decode_arrow_stream_strict(q1.body.view_of())).ok() ?? (Schema.new([]), [])
+        assert ch1.len() == 1u64 && ch1[0u64].get_value(0u64, 0u64).equals(.Int64(7))
+
+        assert_problem(
+            srv.handle(make_req("POST", "/chargewire/v1/sessions/$s2/statements", "", [auth.clone()], "{\"sql\":\"SELECT * FROM scratch\"}")),
+            400u16,
+            "sql_error",
+        )
+
+        // CREATE SCHEMA + USE sync + PATCH mixed valid/invalid options
+        assert srv.handle(make_req("POST", "/chargewire/v1/sessions/$s1/statements", "", [auth.clone()], "{\"sql\":\"CREATE SCHEMA moved_here\"}")).status == 201u16
+        assert srv.handle(make_req("POST", "/chargewire/v1/sessions/$s1/statements", "", [auth.clone()], "{\"sql\":\"USE moved_here\"}")).status == 201u16
+        let g1 = srv.handle(make_req("GET", "/chargewire/v1/sessions/$s1", "", [auth.clone()], ""))
+        let g1c = std.json.Cursor.new(g1.body.view_of())
+        let g1o = match (try g1c.field("options")) { .Ok(v) => v, .Err(_) => g1c }
+        assert (try g1o.opt_str("schema")).ok() == .Some(.Some("moved_here"))
+
+        let patched = srv.handle(make_req(
+            "PATCH",
+            "/chargewire/v1/sessions/$s1",
+            "",
+            [auth.clone()],
+            "{\"options\":{\"schema\":\"main\",\"autocommit\":\"maybe\",\"bogus\":true}}",
+        ))
+        assert patched.status == 200u16
+        let pc = std.json.Cursor.new(patched.body.view_of())
+        let po = match (try pc.field("options")) { .Ok(v) => v, .Err(_) => pc }
+        assert (try po.opt_str("schema")).ok() == .Some(.Some("main"))
+        let pe = match (try pc.field("errors")) { .Ok(v) => v, .Err(_) => pc }
+        assert match (try pe.opt_field("autocommit")) { .Ok(.Some(_)) => true, _ => false }
+        assert match (try pe.opt_field("bogus")) { .Ok(.Some(_)) => true, _ => false }
+
+        // Autocommit=false transaction isolation, rollback, and cross-session commit visibility
+        let _ = srv.handle(make_req("PATCH", "/chargewire/v1/sessions/$s1", "", [auth.clone()], "{\"options\":{\"autocommit\":false}}"))
+        let gtx = srv.handle(make_req("GET", "/chargewire/v1/sessions/$s1", "", [auth.clone()], ""))
+        assert (try std.json.Cursor.new(gtx.body.view_of()).opt_str("transaction")).ok() == .Some(.Some("open"))
+
+        assert srv.handle(make_req("POST", "/chargewire/v1/sessions/$s1/statements", "", [auth.clone()], "{\"sql\":\"INSERT INTO tx_tbl VALUES (10)\"}")).status == 201u16
+        // Invalid schema PATCH inside open tx leaves tx open!
+        assert srv.handle(make_req("PATCH", "/chargewire/v1/sessions/$s1", "", [auth.clone()], "{\"options\":{\"schema\":\"missing_sch\"}}")).status == 200u16
+        let gtx2 = srv.handle(make_req("GET", "/chargewire/v1/sessions/$s1", "", [auth.clone()], ""))
+        assert (try std.json.Cursor.new(gtx2.body.view_of()).opt_str("transaction")).ok() == .Some(.Some("open"))
+
+        // Uncommitted row is invisible to s2
+        let s2_before = srv.handle(make_req("POST", "/chargewire/v1/sessions/$s2/statements", "", [auth.clone(), ("Accept", MEDIA_ARROW)], "{\"sql\":\"SELECT COUNT(*) FROM tx_tbl\"}"))
+        let (_, ch_b) = (try decode_arrow_stream_strict(s2_before.body.view_of())).ok() ?? (Schema.new([]), [])
+        assert ch_b[0u64].get_value(0u64, 0u64).equals(.Int64(0))
+
+        // Rollback discards uncommitted row and keeps tx open
+        let rb = srv.handle(make_req("POST", "/chargewire/v1/sessions/$s1/rollback", "", [auth.clone()], ""))
+        assert rb.status == 204u16 && rb.body.is_empty()
+        let gtx3 = srv.handle(make_req("GET", "/chargewire/v1/sessions/$s1", "", [auth.clone()], ""))
+        assert (try std.json.Cursor.new(gtx3.body.view_of()).opt_str("transaction")).ok() == .Some(.Some("open"))
+
+        // Insert and COMMIT -> visible to s2!
+        assert srv.handle(make_req("POST", "/chargewire/v1/sessions/$s1/statements", "", [auth.clone()], "{\"sql\":\"INSERT INTO tx_tbl VALUES (42)\"}")).status == 201u16
+        assert srv.handle(make_req("POST", "/chargewire/v1/sessions/$s1/commit", "", [auth.clone()], "")).status == 204u16
+        let s2_after = srv.handle(make_req("POST", "/chargewire/v1/sessions/$s2/statements", "", [auth.clone(), ("Accept", MEDIA_ARROW)], "{\"sql\":\"SELECT COUNT(*) FROM tx_tbl\"}"))
+        let (_, ch_a) = (try decode_arrow_stream_strict(s2_after.body.view_of())).ok() ?? (Schema.new([]), [])
+        assert ch_a[0u64].get_value(0u64, 0u64).equals(.Int64(1))
+
+        // Delete session -> 204 then 404
+        assert srv.handle(make_req("DELETE", "/chargewire/v1/sessions/$s2", "", [auth.clone()], "")).status == 204u16
+        assert_problem(srv.handle(make_req("GET", "/chargewire/v1/sessions/$s2", "", [auth.clone()], "")), 404u16, "session_not_found")
+
+        // Advance clock past idle_timeout_s while s1 has open tx -> 401 session_ended (idle_in_transaction)
+        std.sys.Clock.Test.advance(std.time.seconds(45))
+        let ended = srv.handle(make_req("GET", "/chargewire/v1/sessions/$s1", "", [auth.clone()], ""))
+        assert_problem(ended, 401u16, "session_ended")
+        assert (try std.json.Cursor.new(ended.body.view_of()).opt_str("reason")).ok() == .Some(.Some("idle_in_transaction"))
+    }
+}
+
+// ============================================================================
+// 3. Statements: Params, Compression, Partitions, Resumption, Retention, Idempotency
+// ============================================================================
+
+test "chargewire statements params compression partitions resumption and idempotency" {
+    let mem = MemoryBackendHandle.new()
+    defer MemoryBackendHandle.release(move mem)
+    mem.register_table(
+        TableSchema {
+            catalog: "memory"
+            schema: "main"
+            table: "once_t"
+            columns: [ColumnSpec.new("v", .Int64)]
+        },
+        [],
+        Map.new(),
+    )
+    let cfg = test_config()
+    cfg.result_retention_s = 60u64
+    let srv = Server.new(cfg)
+
+    provide {
+        SqlBackend.Memory(move mem.inner.share()),
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+    } {
+        let tok = login_token(mut srv, "admin", "s3:cret_password")
+        let auth = ("Authorization", "Bearer $tok")
+        let sid = create_session(mut srv, tok, "{}")
+
+        // Positional `?`, numbered `$1/$2`, named `$region`, and exact i64 overflow rejection
+        let p1 = srv.handle(make_req(
+            "POST",
+            "/chargewire/v1/sessions/$sid/statements",
+            "",
+            [auth.clone(), ("Accept", MEDIA_ARROW)],
+            "{\"sql\":\"SELECT ? AS i, ? AS f, ? AS s, ? AS b, ? AS n\",\"parameters\":[7, 2.5, \"text\", true, null]}",
+        ))
+        assert p1.status == 200u16
+        assert_common_headers(p1)
+        let (_, ch_p1) = (try decode_arrow_stream_strict(p1.body.view_of())).ok() ?? (Schema.new([]), [])
+        assert ch_p1[0u64].get_value(0u64, 0u64).equals(.Int64(7))
+        assert ch_p1[0u64].get_value(1u64, 0u64).equals(.Float64(2.5))
+        assert ch_p1[0u64].get_value(2u64, 0u64).equals(.Varchar("text"))
+        assert ch_p1[0u64].get_value(3u64, 0u64).equals(.Bool(true))
+        assert ch_p1[0u64].get_value(4u64, 0u64).is_null()
+
+        let p2 = srv.handle(make_req(
+            "POST",
+            "/chargewire/v1/sessions/$sid/statements",
+            "",
+            [auth.clone(), ("Accept", MEDIA_ARROW)],
+            "{\"sql\":\"SELECT $$2 AS second, $$1 AS first\",\"parameters\":[\"a\",\"b\"]}",
+        ))
+        assert p2.status == 200u16
+        let (_, ch_p2) = (try decode_arrow_stream_strict(p2.body.view_of())).ok() ?? (Schema.new([]), [])
+        assert ch_p2[0u64].get_value(0u64, 0u64).equals(.Varchar("b"))
+        assert ch_p2[0u64].get_value(1u64, 0u64).equals(.Varchar("a"))
+
+        let p3 = srv.handle(make_req(
+            "POST",
+            "/chargewire/v1/sessions/$sid/statements",
+            "",
+            [auth.clone(), ("Accept", MEDIA_ARROW)],
+            "{\"sql\":\"SELECT $$region AS r, $$limit AS l\",\"parameters\":{\"region\":\"EU\",\"limit\":9}}",
+        ))
+        assert p3.status == 200u16
+        let (_, ch_p3) = (try decode_arrow_stream_strict(p3.body.view_of())).ok() ?? (Schema.new([]), [])
+        assert ch_p3[0u64].get_value(0u64, 0u64).equals(.Varchar("EU"))
+        assert ch_p3[0u64].get_value(1u64, 0u64).equals(.Int64(9))
+
+        // Integer outside 64-bit signed range MUST fail 400 bad_request
+        assert_problem(
+            srv.handle(make_req(
+                "POST",
+                "/chargewire/v1/sessions/$sid/statements",
+                "",
+                [auth.clone(), ("Accept", MEDIA_ARROW)],
+                "{\"sql\":\"SELECT ?\",\"parameters\":[99999999999999999999999999999999999999]}",
+            )),
+            400u16,
+            "bad_request",
+        )
+
+        // Unretained streamed result cannot be re-read -> 409 result_not_resumable
+        let qid_unret = resp_header(p1, "Chargewire-Statement-Id") ?? ""
+        assert_problem(
+            srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/statements/$qid_unret/result", "", [auth.clone()], "")),
+            409u16,
+            "result_not_resumable",
+        )
+
+        // Query-Tag validation
+        assert srv.handle(make_req(
+            "POST",
+            "/chargewire/v1/sessions/$sid/statements",
+            "",
+            [auth.clone(), ("Accept", MEDIA_ARROW), ("Chargewire-Query-Tag", "{\"job\":\"nightly\"}")],
+            "{\"sql\":\"SELECT 1 AS v\"}",
+        )).status == 200u16
+        assert_problem(
+            srv.handle(make_req(
+                "POST",
+                "/chargewire/v1/sessions/$sid/statements",
+                "",
+                [auth.clone(), ("Accept", MEDIA_ARROW), ("Chargewire-Query-Tag", "[1,2]")],
+                "{\"sql\":\"SELECT 1 AS v\"}",
+            )),
+            400u16,
+            "bad_request",
+        )
+
+        // Idempotency-Key: DML runs once, replay returns 200, reuse with different body -> 422
+        let i1 = srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/statements", "", [auth.clone(), ("Idempotency-Key", "k-1")], "{\"sql\":\"INSERT INTO once_t VALUES (1)\"}"))
+        assert i1.status == 201u16
+        let i2 = srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/statements", "", [auth.clone(), ("Idempotency-Key", "k-1")], "{\"sql\":\"INSERT INTO once_t VALUES (1)\"}"))
+        assert i2.status == 200u16
+        assert mem.table_row_count("memory", "main", "once_t") == .Some(1u64)
+        assert_problem(
+            srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/statements", "", [auth.clone(), ("Idempotency-Key", "k-1")], "{\"sql\":\"INSERT INTO once_t VALUES (2)\"}")),
+            422u16,
+            "idempotency_key_reused",
+        )
+
+        // Result of update statement -> 400 bad_request
+        let qid_upd = resp_header(i1, "Chargewire-Statement-Id") ?? ""
+        assert_problem(
+            srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/statements/$qid_upd/result", "", [auth.clone()], "")),
+            400u16,
+            "bad_request",
+        )
+
+        // Multi-batch query (6000 rows -> 3 chunks of 2048/2048/1904) with partitions, LZ4/Zstd, from_batch & expiry
+        let async_resp = srv.handle(make_req(
+            "POST",
+            "/chargewire/v1/sessions/$sid/statements",
+            "",
+            [auth.clone(), ("Prefer", "respond-async"), ("Chargewire-Result-Partitions", "2"), ("Chargewire-Result-Order", "preserve")],
+            "{\"sql\":\"SELECT RANGE(6000)\"}",
+        ))
+        assert async_resp.status == 201u16
+        let ac = std.json.Cursor.new(async_resp.body.view_of())
+        let qid_big = ((try ac.opt_str("statement_id")).ok() ?? .None) ?? ""
+        let res_obj = match (try ac.field("result")) { .Ok(v) => v, .Err(_) => ac }
+        assert (try res_obj.opt_str("partition_order")).ok() == .Some(.Some("interleaved"))
+        assert (try res_obj.opt_bool("retained")).ok() == .Some(.Some(true))
+
+        let r_none = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/statements/$qid_big/result", "partition=0", [auth.clone()], ""))
+        let r_lz4 = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/statements/$qid_big/result", "partition=0", [auth.clone(), ("Chargewire-IPC-Compression", "brotli, lz4_frame, zstd")], ""))
+        let r_zstd = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/statements/$qid_big/result", "partition=0", [auth.clone(), ("Chargewire-IPC-Compression", "zstd, lz4_frame")], ""))
+        assert r_none.status == 200u16 && resp_header(r_none, "Chargewire-IPC-Compression") == .Some("none")
+        assert r_lz4.status == 200u16 && resp_header(r_lz4, "Chargewire-IPC-Compression") == .Some("lz4_frame")
+        assert r_zstd.status == 200u16 && resp_header(r_zstd, "Chargewire-IPC-Compression") == .Some("zstd")
+        let lz4_magic: Vec<u8> = [0x04u8, 0x22u8, 0x4Du8, 0x18u8]
+        let zstd_magic: Vec<u8> = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8]
+        assert contains_bytes(r_lz4.body.view_of(), lz4_magic.view_of())
+        assert contains_bytes(r_zstd.body.view_of(), zstd_magic.view_of())
+        assert r_lz4.body.len() < r_none.body.len()
+        assert r_zstd.body.len() < r_none.body.len()
+
+        // Partition 0 has 2 batches (chunks 0 and 2 -> 2048 + 1904); from_batch=1 returns 1904 rows
+        let r_tail = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/statements/$qid_big/result", "partition=0&from_batch=1", [auth.clone()], ""))
+        assert r_tail.status == 200u16
+        let (_, tail_chunks) = (try decode_arrow_stream_strict(r_tail.body.view_of())).ok() ?? (Schema.new([]), [])
+        assert tail_chunks.len() == 1u64 && tail_chunks[0u64].row_count == 1904u64
+
+        // Out-of-bounds partition -> 404 partition_not_found
+        assert_problem(
+            srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/statements/$qid_big/result", "partition=2", [auth.clone()], "")),
+            404u16,
+            "partition_not_found",
+        )
+
+        // Advance clock past result_retention_s -> 410 result_expired
+        std.sys.Clock.Test.advance(std.time.seconds(70))
+        assert_problem(
+            srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/statements/$qid_big/result", "partition=0", [auth.clone()], "")),
+            410u16,
+            "result_expired",
+        )
+    }
+}
+
+// ============================================================================
+// 4. Prepared Statements (JSON & Arrow IPC Parameters, Zero-Row Arrow Params)
+// ============================================================================
+
+test "chargewire prepared statements with json and arrow parameters" {
+    let mem = MemoryBackendHandle.new()
+    defer MemoryBackendHandle.release(move mem)
+    mem.register_table(
+        TableSchema {
+            catalog: "memory"
+            schema: "main"
+            table: "prep_ins"
+            columns: [ColumnSpec.new("id", .Int64), ColumnSpec.new("name", .Varchar)]
+        },
+        [],
+        Map.new(),
+    )
+    let srv = Server.new(test_config())
+
+    provide {
+        SqlBackend.Memory(move mem.inner.share()),
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+    } {
+        let tok = login_token(mut srv, "admin", "s3:cret_password")
+        let auth = ("Authorization", "Bearer $tok")
+        let sid = create_session(mut srv, tok, "{}")
+
+        // Prepare does NOT execute SQL
+        let prep_q = srv.handle(make_req(
+            "POST",
+            "/chargewire/v1/sessions/$sid/prepared",
+            "",
+            [auth.clone()],
+            "{\"sql\":\"SELECT ? AS num, ? AS label\"}",
+        ))
+        assert prep_q.status == 201u16
+        assert mem.query_log().is_empty()
+        let pqc = std.json.Cursor.new(prep_q.body.view_of())
+        let pid_q = ((try pqc.opt_str("prepared_id")).ok() ?? .None) ?? ""
+        assert pid_q.starts_with("p_")
+        assert (try pqc.opt_str("result_kind")).ok() == .Some(.Some("rows"))
+        let pschema_b64 = ((try pqc.opt_str("parameter_schema")).ok() ?? .None) ?? ""
+        let pschema_bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(pschema_b64).view_of(), std.enc.Base64.Standard)).ok() ?? []
+        let (pschema, _) = (try decode_arrow_batches_strict(pschema_bytes.view_of())).ok() ?? (arrow.Schema.new([]), [])
+        assert pschema.num_fields() == 2u64
+
+        // Execute with JSON params
+        let ex_j = srv.handle(make_req(
+            "POST",
+            "/chargewire/v1/sessions/$sid/prepared/$pid_q/execute",
+            "",
+            [auth.clone(), ("Accept", MEDIA_ARROW)],
+            "{\"parameters\":[42, \"hi\"]}",
+        ))
+        assert ex_j.status == 200u16
+        let (_, ch_j) = (try decode_arrow_stream_strict(ex_j.body.view_of())).ok() ?? (Schema.new([]), [])
+        assert ch_j[0u64].get_value(0u64, 0u64).equals(.Int64(42))
+        assert ch_j[0u64].get_value(1u64, 0u64).equals(.Varchar("hi"))
+
+        // Execute with 2-row Arrow IPC parameter stream -> concatenated 2 rows!
+        let arrow_param_schema = Schema.new([ColumnSpec.new("p1", .Int64), ColumnSpec.new("p2", .Varchar)])
+        let param_batch = RowBatch.from_columns([ColumnVector.from_i64([3, 10]), ColumnVector.from_str(["x", "y"])])
+        let param_stream = (try encode_arrow_stream(arrow_param_schema, [move param_batch], "none")).ok() ?? []
+        let ex_a = srv.handle(make_bin_req(
+            "POST",
+            "/chargewire/v1/sessions/$sid/prepared/$pid_q/execute",
+            "",
+            [auth.clone(), ("Content-Type", MEDIA_ARROW), ("Accept", MEDIA_ARROW)],
+            move param_stream,
+        ))
+        assert ex_a.status == 200u16
+        let (_, ch_a) = (try decode_arrow_stream_strict(ex_a.body.view_of())).ok() ?? (Schema.new([]), [])
+        let total_rows: u64 = 0
+        for b in ch_a { total_rows += b.row_count }
+        assert total_rows == 2u64
+
+        // Zero-row Arrow param stream -> 0-row Arrow result with result schema
+        let empty_batches: Vec<RowBatch> = []
+        let empty_stream = (try encode_arrow_stream(arrow_param_schema, empty_batches.view_of(), "none")).ok() ?? []
+        let ex_0 = srv.handle(make_bin_req(
+            "POST",
+            "/chargewire/v1/sessions/$sid/prepared/$pid_q/execute",
+            "",
+            [auth.clone(), ("Content-Type", MEDIA_ARROW), ("Accept", MEDIA_ARROW)],
+            move empty_stream,
+        ))
+        assert ex_0.status == 200u16
+        let (sch_0, ch_0) = (try decode_arrow_stream_strict(ex_0.body.view_of())).ok() ?? (Schema.new([]), [])
+        assert ch_0.is_empty() && sch_0.len() == 1u64
+
+        // Batch INSERT via Zstd-compressed Arrow params -> rows_affected = 3
+        let prep_i = srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/prepared", "", [auth.clone()], "{\"sql\":\"INSERT INTO prep_ins VALUES (?, ?)\"}"))
+        assert prep_i.status == 201u16
+        let pic = std.json.Cursor.new(prep_i.body.view_of())
+        let pid_i = ((try pic.opt_str("prepared_id")).ok() ?? .None) ?? ""
+        assert (try pic.opt_str("result_kind")).ok() == .Some(.Some("update"))
+
+        let ins_batch = RowBatch.from_columns([ColumnVector.from_i64([1, 2, 3]), ColumnVector.from_str(["a", "b", "c"])])
+        let ins_stream = (try encode_arrow_stream(arrow_param_schema, [move ins_batch], "zstd")).ok() ?? []
+        let ex_i = srv.handle(make_bin_req(
+            "POST",
+            "/chargewire/v1/sessions/$sid/prepared/$pid_i/execute",
+            "",
+            [auth.clone(), ("Content-Type", MEDIA_ARROW), ("Accept", MEDIA_ARROW)],
+            move ins_stream,
+        ))
+        assert ex_i.status == 200u16
+        let ex_ic = std.json.Cursor.new(ex_i.body.view_of())
+        let res_i = match (try ex_ic.field("result")) { .Ok(v) => v, .Err(_) => ex_ic }
+        assert (try res_i.opt_u64("rows_affected")).ok() == .Some(.Some(3u64))
+        assert mem.table_row_count("memory", "main", "prep_ins") == .Some(3u64)
+
+        // Delete prepared statement -> 204, then 404
+        assert srv.handle(make_req("DELETE", "/chargewire/v1/sessions/$sid/prepared/$pid_i", "", [auth.clone()], "")).status == 204u16
+        assert_problem(
+            srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/prepared/$pid_i/execute", "", [auth.clone()], "{}")),
+            404u16,
+            "prepared_not_found",
+        )
+    }
+}
+
+// ============================================================================
+// 5. Single & Partitioned Ingest (Modes, Name Binding, Defaults, Strict EOS, 415, Abort)
+// ============================================================================
+
+test "chargewire single and partitioned bulk ingest with name binding and strict validation" {
+    let mem = MemoryBackendHandle.new()
+    defer MemoryBackendHandle.release(move mem)
+    let defs: Map<str, Value> = Map.new()
+    defs.insert("C", .Int64(99))
+    mem.register_table(
+        TableSchema {
+            catalog: "memory"
+            schema: "main"
+            table: "by_name"
+            columns: [
+                ColumnSpec { name: "a", ty: .Int64, nullable: false },
+                ColumnSpec.new("b", .Int64),
+                ColumnSpec.new("c", .Int64),
+            ]
+        },
+        [],
+        defs,
+    )
+    let srv = Server.new(test_config())
+
+    provide {
+        SqlBackend.Memory(move mem.inner.share()),
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+    } {
+        let tok = login_token(mut srv, "admin", "s3:cret_password")
+        let auth = ("Authorization", "Bearer $tok")
+        let sid = create_session(mut srv, tok, "{}")
+
+        let sc = Schema.new([ColumnSpec.new("k", .Int64), ColumnSpec.new("v", .Varchar)])
+        let batch = RowBatch.from_columns([ColumnVector.from_i64([1, 2, 3]), ColumnVector.from_str(["a", "b", "c"])])
+        let stream_zstd = (try encode_arrow_stream(sc, [batch.clone()], "zstd")).ok() ?? []
+        let stream_lz4 = (try encode_arrow_stream(sc, [batch.clone()], "lz4_frame")).ok() ?? []
+
+        // Truncated Arrow stream (missing EOS) -> 400 bad_request
+        let trunc = stream_lz4.slice(0u64, stream_lz4.len() - 8u64)
+        assert_problem(
+            srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingest", "table=t_trunc&mode=create", [auth.clone(), ("Content-Type", MEDIA_ARROW)], move trunc)),
+            400u16,
+            "bad_request",
+        )
+
+        // create -> 200; idempotent retry -> 200; duplicate create -> 400 sql_error (42P07); append missing -> 400 (42P01)
+        let r_cr = srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingest", "table=ing_t&mode=create", [auth.clone(), ("Content-Type", MEDIA_ARROW), ("Idempotency-Key", "ing-1")], stream_zstd.clone()))
+        assert r_cr.status == 200u16
+        assert (try std.json.Cursor.new(r_cr.body.view_of()).opt_u64("rows_ingested")).ok() == .Some(.Some(3u64))
+
+        let r_retry = srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingest", "table=ing_t&mode=create", [auth.clone(), ("Content-Type", MEDIA_ARROW), ("Idempotency-Key", "ing-1")], stream_zstd.clone()))
+        assert r_retry.status == 200u16
+        assert mem.table_row_count("memory", "main", "ing_t") == .Some(3u64)
+
+        let r_dup = srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingest", "table=ing_t&mode=create", [auth.clone(), ("Content-Type", MEDIA_ARROW)], stream_lz4.clone()))
+        assert_problem(r_dup, 400u16, "sql_error")
+        assert (try std.json.Cursor.new(r_dup.body.view_of()).opt_str("sqlstate")).ok() == .Some(.Some("42P07"))
+
+        let r_miss = srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingest", "table=no_such&mode=append", [auth.clone(), ("Content-Type", MEDIA_ARROW)], stream_lz4.clone()))
+        assert_problem(r_miss, 400u16, "sql_error")
+        assert (try std.json.Cursor.new(r_miss.body.view_of()).opt_str("sqlstate")).ok() == .Some(.Some("42P01"))
+
+        // Column-by-name binding (reversed columns + omitted column with DEFAULT 99)
+        let sc_rev = Schema.new([ColumnSpec.new("b", .Int64), ColumnSpec.new("a", .Int64)])
+        let b_rev = RowBatch.from_columns([ColumnVector.from_i64([100]), ColumnVector.from_i64([1])])
+        let s_rev = (try encode_arrow_stream(sc_rev, [move b_rev], "none")).ok() ?? []
+        assert srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingest", "table=by_name&mode=append", [auth.clone(), ("Content-Type", MEDIA_ARROW)], move s_rev)).status == 200u16
+
+        let q_bn = srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/statements", "", [auth.clone(), ("Accept", MEDIA_ARROW)], "{\"sql\":\"SELECT * FROM by_name\"}"))
+        let (_, ch_bn) = (try decode_arrow_stream_strict(q_bn.body.view_of())).ok() ?? (Schema.new([]), [])
+        assert ch_bn[0u64].get_value(0u64, 0u64).equals(.Int64(1))
+        assert ch_bn[0u64].get_value(1u64, 0u64).equals(.Int64(100))
+        assert ch_bn[0u64].get_value(2u64, 0u64).equals(.Int64(99))
+
+        // NOT NULL violation -> 422 execution_error (23502)
+        let sc_nn = Schema.new([ColumnSpec.new("a", .Int64)])
+        let cv_nn = ColumnVector.with_capacity(.Int64, 1u64)
+        cv_nn.push_null()
+        let s_nn = (try encode_arrow_stream(sc_nn, [RowBatch.from_columns([move cv_nn])], "none")).ok() ?? []
+        let r_nn = srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingest", "table=by_name&mode=append", [auth.clone(), ("Content-Type", MEDIA_ARROW)], move s_nn))
+        assert_problem(r_nn, 422u16, "execution_error")
+        assert (try std.json.Cursor.new(r_nn.body.view_of()).opt_str("sqlstate")).ok() == .Some(.Some("23502"))
+
+        // Extra unknown column -> 400 sql_error
+        let sc_ex = Schema.new([ColumnSpec.new("a", .Int64), ColumnSpec.new("extra_col", .Int64)])
+        let s_ex = (try encode_arrow_stream(sc_ex, [RowBatch.from_columns([ColumnVector.from_i64([1]), ColumnVector.from_i64([2])])], "none")).ok() ?? []
+        assert_problem(
+            srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingest", "table=by_name&mode=append", [auth.clone(), ("Content-Type", MEDIA_ARROW)], move s_ex)),
+            400u16,
+            "sql_error",
+        )
+
+        // Sub-microsecond Duration(Nanosecond) -> 415 unsupported_arrow_type
+        let ns_schema = arrow.Schema.new([arrow.Field.new("d", arrow.DataType.Duration { unit: arrow.TimeUnit.Nanosecond }, true)])
+        let ns_b = arrow.Int64Builder.with_capacity(1u64)
+        ns_b.append(1_500_000_123)
+        let ns_arr = (try arrow.Int64Builder.finish_as(move ns_b, arrow.DataType.Duration { unit: arrow.TimeUnit.Nanosecond })).ok() ?? arrow.Array.Null(arrow.NullArray.new(1u64))
+        if (try arrow.RecordBatch.new(ns_schema.clone(), [move ns_arr])).ok() is .Some(nb) {
+            let ns_stream = (try encode_arrow_batches(ns_schema, [move nb], "none")).ok() ?? []
+            assert_problem(
+                srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingest", "table=ing_ns&mode=create", [auth.clone(), ("Content-Type", MEDIA_ARROW)], move ns_stream)),
+                415u16,
+                "unsupported_arrow_type",
+            )
+        }
+
+        // Decimal128(4, 2) holding 123456 (6 digits) -> 415 unsupported_arrow_type
+        let bad_dec_dt = arrow.DataType.Decimal128 { precision: 4u8, scale: 2i8 }
+        let bad_dec_buf = std.bytes.Bytes.with_capacity(16u64)
+        bad_dec_buf.push_u64_le(123456u64)
+        bad_dec_buf.push_u64_le(0u64)
+        if (try arrow.PrimitiveArray.from_parts(bad_dec_dt.clone(), arrow.Buffer.from_bytes(move bad_dec_buf), arrow.NullBuffer.none(1u64), 0u64, 1u64)).ok() is .Some(pa) {
+            let bds = arrow.Schema.new([arrow.Field.new("d", bad_dec_dt, true)])
+            if (try arrow.RecordBatch.new(bds.clone(), [arrow.Array.Primitive(move pa)])).ok() is .Some(bdb) {
+                let bds_stream = (try encode_arrow_batches(bds, [move bdb], "none")).ok() ?? []
+                assert_problem(
+                    srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingest", "table=bad_dec&mode=create", [auth.clone(), ("Content-Type", MEDIA_ARROW)], move bds_stream)),
+                    415u16,
+                    "unsupported_arrow_type",
+                )
+            }
+        }
+
+        // Partitioned ingest lifecycle: open -> parts 0, 2 -> incomplete 409 -> part 1 -> commit -> 9 rows
+        let opened = srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/ingests", "", [auth.clone()], "{\"table\":\"pi_tbl\",\"mode\":\"create\"}"))
+        assert opened.status == 201u16
+        let iid = ((try std.json.Cursor.new(opened.body.view_of()).opt_str("ingest_id")).ok() ?? .None) ?? ""
+        assert iid.starts_with("i_")
+
+        assert srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingests/$iid/parts/0", "", [auth.clone(), ("Content-Type", MEDIA_ARROW), ("Idempotency-Key", "p0")], stream_lz4.clone())).status == 200u16
+        assert srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingests/$iid/parts/0", "", [auth.clone(), ("Content-Type", MEDIA_ARROW), ("Idempotency-Key", "p0")], stream_lz4.clone())).status == 200u16
+        assert_problem(
+            srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingests/$iid/parts/0", "", [auth.clone(), ("Content-Type", MEDIA_ARROW)], stream_lz4.clone())),
+            409u16,
+            "ingest_part_exists",
+        )
+        assert srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingests/$iid/parts/2", "", [auth.clone(), ("Content-Type", MEDIA_ARROW)], stream_zstd.clone())).status == 200u16
+        assert_problem(
+            srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/ingests/$iid/commit", "", [auth.clone()], "{\"part_count\":3}")),
+            409u16,
+            "ingest_incomplete",
+        )
+        assert srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingests/$iid/parts/1", "", [auth.clone(), ("Content-Type", MEDIA_ARROW)], stream_lz4.clone())).status == 200u16
+        let committed = srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/ingests/$iid/commit", "", [auth.clone()], "{\"part_count\":3}"))
+        assert committed.status == 200u16
+        assert (try std.json.Cursor.new(committed.body.view_of()).opt_u64("rows_ingested")).ok() == .Some(.Some(9u64))
+
+        // Disconnect hook on partitioned ingest -> 422 execution_error naming interrupted part
+        let op_d = srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/ingests", "", [auth.clone()], "{\"table\":\"pi_disc\",\"mode\":\"create\"}"))
+        let iid_d = ((try std.json.Cursor.new(op_d.body.view_of()).opt_str("ingest_id")).ok() ?? .None) ?? ""
+        assert srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingests/$iid_d/parts/0", "", [auth.clone(), ("Content-Type", MEDIA_ARROW)], stream_lz4.clone())).status == 200u16
+        srv.on_body_aborted("/chargewire/v1/sessions/$sid/ingests/$iid_d/parts/1")
+        let cm_d = srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/ingests/$iid_d/commit", "", [auth.clone()], "{\"part_count\":2}"))
+        assert_problem(cm_d, 422u16, "execution_error")
+        assert (((try std.json.Cursor.new(cm_d.body.view_of()).opt_str("detail")).ok() ?? .None) ?? "").contains("part 1")
+
+        // Abort partitioned ingest -> DELETE 204 then 404
+        assert srv.handle(make_req("DELETE", "/chargewire/v1/sessions/$sid/ingests/$iid_d", "", [auth.clone()], "")).status == 204u16
+        assert_problem(
+            srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/ingests/$iid_d", "", [auth.clone()], "")),
+            404u16,
+            "ingest_not_found",
+        )
+    }
+}
+
+// ============================================================================
+// 6. All 10 Flight SQL Metadata Endpoints
+// ============================================================================
+
+test "chargewire all 10 flight sql metadata endpoints" {
+    let mem = MemoryBackendHandle.new()
+    defer MemoryBackendHandle.release(move mem)
+    mem.add_schema("memory", "meta_s")
+    mem.register_table(
+        TableSchema {
+            catalog: "memory"
+            schema: "main"
+            table: "meta_parent"
+            columns: [ColumnSpec.new("a", .Int64), ColumnSpec.new("b", .Int64)]
+            primary_keys: ["a", "b"]
+        },
+        [],
+        Map.new(),
+    )
+    mem.register_table(
+        TableSchema {
+            catalog: "memory"
+            schema: "main"
+            table: "meta_desc"
+            columns: [
+                ColumnSpec {
+                    name: "id"
+                    ty: .Int64
+                    logical_type: .Some(.Int32)
+                    nullable: false
+                    remarks: .Some("the id")
+                    type_name: .Some("INTEGER")
+                },
+                ColumnSpec {
+                    name: "label"
+                    ty: .Varchar
+                    nullable: false
+                    default_sql: .Some("'x'")
+                    type_name: .Some("VARCHAR")
+                },
+                ColumnSpec {
+                    name: "amt"
+                    ty: .Float64
+                    logical_type: .Some(.Decimal128 { precision: 10u8, scale: 3i8 })
+                    nullable: true
+                    type_name: .Some("DECIMAL(10, 3)")
+                },
+            ]
+            primary_keys: ["id"]
+        },
+        [],
+        Map.new(),
+    )
+    mem.register_foreign_key(ForeignKeyRow {
+        pk_catalog_name: .Some("memory")
+        pk_db_schema_name: .Some("main")
+        pk_table_name: "meta_parent"
+        pk_column_name: "a"
+        fk_catalog_name: .Some("memory")
+        fk_db_schema_name: .Some("main")
+        fk_table_name: "meta_child"
+        fk_column_name: "x"
+        key_sequence: 1i32
+        fk_key_name: .Some("fk_child_parent")
+        pk_key_name: .Some("meta_parent_pkey")
+    })
+    mem.register_foreign_key(ForeignKeyRow {
+        pk_catalog_name: .Some("memory")
+        pk_db_schema_name: .Some("main")
+        pk_table_name: "meta_parent"
+        pk_column_name: "b"
+        fk_catalog_name: .Some("memory")
+        fk_db_schema_name: .Some("main")
+        fk_table_name: "meta_child"
+        fk_column_name: "y"
+        key_sequence: 2i32
+        fk_key_name: .Some("fk_child_parent")
+        pk_key_name: .Some("meta_parent_pkey")
+    })
+
+    let cfg = test_config()
+    cfg.no_auth = true
+    let srv = Server.new(cfg)
+
+    provide {
+        SqlBackend.Memory(move mem.inner.share()),
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+    } {
+        let sid = create_session(mut srv, "", "{}")
+
+        // 1. server-info
+        let si = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/server-info", "", [], ""))
+        assert si.status == 200u16
+        let sic = std.json.Cursor.new(si.body.view_of())
+        assert (try sic.opt_str("server_name")).ok() == .Some(.Some("chargewire"))
+        assert (try sic.opt_str("sql_identifier_quote_char")).ok() == .Some(.Some("\""))
+        assert (try sic.opt_bool("sql_transactions_supported")).ok() == .Some(.Some(true))
+
+        // 2. catalogs
+        let r_cat = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/catalogs", "", [], ""))
+        assert r_cat.status == 200u16
+        let (s_cat, b_cat) = (try decode_arrow_batches_strict(r_cat.body.view_of())).ok() ?? (arrow.Schema.new([]), [])
+        assert s_cat.num_fields() == 1u64 && s_cat.fields[0u64].name == "catalog_name" && !s_cat.fields[0u64].nullable
+        assert b_cat.len() == 1u64 && b_cat[0u64].num_rows() >= 1u64
+
+        // 3. db-schemas
+        let r_sch = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/db-schemas", "db_schema_filter_pattern=meta%25", [], ""))
+        assert r_sch.status == 200u16
+        let (s_sch, b_sch) = (try decode_arrow_batches_strict(r_sch.body.view_of())).ok() ?? (arrow.Schema.new([]), [])
+        assert s_sch.num_fields() == 2u64 && b_sch[0u64].num_rows() == 1u64
+
+        // 4. tables with LIKE escape (`meta\_desc`) + include_schema=true
+        let r_tbl = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/tables", "table_name_filter_pattern=meta%5C_desc&include_schema=true", [], ""))
+        assert r_tbl.status == 200u16
+        let (s_tbl, b_tbl) = (try decode_arrow_batches_strict(r_tbl.body.view_of())).ok() ?? (arrow.Schema.new([]), [])
+        assert s_tbl.num_fields() == 5u64 && s_tbl.fields[4u64].name == "table_schema"
+        assert b_tbl.len() == 1u64 && b_tbl[0u64].num_rows() == 1u64
+        let ts_val = (try arrow_cell_to_value(b_tbl[0u64].column(4u64).to_owned(), 0u64)).ok() ?? Value.Null
+        let ts_bytes: Vec<u8> = match move ts_val { .Blob(bs) => move bs, _ => [] }
+        let sr = (try arrow.StreamReader.new(ts_bytes.view_of())).ok()
+        assert sr.is_some()
+        if sr is .Some(reader) {
+            let embedded = reader.schema().to_owned()
+            assert embedded.num_fields() == 3u64
+            assert !embedded.fields[0u64].nullable
+            assert !embedded.fields[1u64].nullable
+            assert embedded.fields[2u64].nullable
+            let has_remarks = false
+            for m in embedded.fields[0u64].metadata {
+                if m.key == "ARROW:FLIGHT:SQL:REMARKS" && m.value == "the id" { has_remarks = true }
+            }
+            assert has_remarks
+            let has_default = false
+            for m in embedded.fields[1u64].metadata {
+                if m.key == "CHARGEWIRE:SQL:COLUMN_DEFAULT" && m.value == "'x'" { has_default = true }
+            }
+            assert has_default
+            let has_prec = false
+            let has_scale = false
+            for m in embedded.fields[2u64].metadata {
+                if m.key == "ARROW:FLIGHT:SQL:PRECISION" && m.value == "10" { has_prec = true }
+                if m.key == "ARROW:FLIGHT:SQL:SCALE" && m.value == "3" { has_scale = true }
+            }
+            assert has_prec && has_scale
+        }
+
+        // 5. table-types
+        let r_tt = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/table-types", "", [], ""))
+        assert r_tt.status == 200u16
+        let (_, b_tt) = (try decode_arrow_batches_strict(r_tt.body.view_of())).ok() ?? (arrow.Schema.new([]), [])
+        assert b_tt[0u64].num_rows() == 3u64
+
+        // 6. primary-keys
+        let r_pk = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/primary-keys", "table=meta_parent", [], ""))
+        assert r_pk.status == 200u16
+        let (s_pk, b_pk) = (try decode_arrow_batches_strict(r_pk.body.view_of())).ok() ?? (arrow.Schema.new([]), [])
+        assert s_pk.num_fields() == 6u64 && b_pk[0u64].num_rows() == 2u64
+
+        // 7, 8, 9. imported-keys, exported-keys, cross-reference
+        let r_ik = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/imported-keys", "table=meta_child", [], ""))
+        let r_ek = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/exported-keys", "table=meta_parent", [], ""))
+        let r_xr = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/cross-reference", "pk_table=meta_parent&fk_table=meta_child", [], ""))
+        assert r_ik.status == 200u16 && r_ek.status == 200u16 && r_xr.status == 200u16
+        let (s_ik, b_ik) = (try decode_arrow_batches_strict(r_ik.body.view_of())).ok() ?? (arrow.Schema.new([]), [])
+        let (s_ek, b_ek) = (try decode_arrow_batches_strict(r_ek.body.view_of())).ok() ?? (arrow.Schema.new([]), [])
+        let (s_xr, b_xr) = (try decode_arrow_batches_strict(r_xr.body.view_of())).ok() ?? (arrow.Schema.new([]), [])
+        assert s_ik.num_fields() == 13u64 && b_ik[0u64].num_rows() == 2u64
+        assert s_ek.num_fields() == 13u64 && b_ek[0u64].num_rows() == 2u64
+        assert s_xr.num_fields() == 13u64 && b_xr[0u64].num_rows() == 2u64
+        // Missing required query params -> 400
+        assert_problem(srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/exported-keys", "", [], "")), 400u16, "bad_request")
+        assert_problem(srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/cross-reference", "pk_table=a", [], "")), 400u16, "bad_request")
+
+        // 10. type-info
+        let r_ti = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/type-info", "", [], ""))
+        assert r_ti.status == 200u16
+        let (s_ti, b_ti) = (try decode_arrow_batches_strict(r_ti.body.view_of())).ok() ?? (arrow.Schema.new([]), [])
+        assert s_ti.num_fields() == 19u64 && b_ti[0u64].num_rows() == 18u64
+        let prev_code: i64 = -1000
+        for row in 0..b_ti[0u64].num_rows() {
+            let v = (try arrow_cell_to_value(b_ti[0u64].column(1u64).to_owned(), row)).ok() ?? Value.Int64(0)
+            if v is .Int64(c) {
+                assert c >= prev_code
+                prev_code = c
+            }
+        }
+        let r_ti4 = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/type-info", "data_type=4", [], ""))
+        let (_, b_ti4) = (try decode_arrow_batches_strict(r_ti4.body.view_of())).ok() ?? (arrow.Schema.new([]), [])
+        assert b_ti4[0u64].num_rows() == 1u64
+
+        assert_problem(srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/nonsense", "", [], "")), 404u16, "not_found")
+    }
+}
+
+// ============================================================================
+// 7. Async Running, Wait, Cancel, Timeout & Execution Failures
+// ============================================================================
+
+test "chargewire async running cancel timeout and runtime execution errors" {
+    let mem = MemoryBackendHandle.new()
+    defer MemoryBackendHandle.release(move mem)
+    let cfg = test_config()
+    cfg.no_auth = true
+    let srv = Server.new(cfg)
+
+    provide {
+        SqlBackend.Memory(move mem.inner.share()),
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+    } {
+        let s1 = create_session(mut srv, "", "{}")
+        let s2 = create_session(mut srv, "", "{}")
+
+        // Async huge range -> running state with batches: null, rows: null -> cancel
+        let sub = srv.handle(make_req(
+            "POST",
+            "/chargewire/v1/sessions/$s1/statements",
+            "",
+            [("Prefer", "respond-async")],
+            "{\"sql\":\"SELECT RANGE(100000000000)\"}",
+        ))
+        assert sub.status == 201u16
+        let sc = std.json.Cursor.new(sub.body.view_of())
+        let qid = ((try sc.opt_str("statement_id")).ok() ?? .None) ?? ""
+        assert (try sc.opt_str("state")).ok() == .Some(.Some("running"))
+        assert std.text.from_utf8_lossy(sub.body.view_of()).contains("\"batches\":null,\"rows\":null")
+        assert_problem(srv.handle(make_req("GET", "/chargewire/v1/sessions/$s1/statements/$qid/result", "", [], "")), 409u16, "result_not_ready")
+        // Cross-session isolation
+        assert_problem(srv.handle(make_req("GET", "/chargewire/v1/sessions/$s2/statements/$qid", "", [], "")), 404u16, "statement_not_found")
+
+        let can = srv.handle(make_req("POST", "/chargewire/v1/sessions/$s1/statements/$qid/cancel", "", [], ""))
+        assert can.status == 202u16
+        assert mem.cancelled_ids().contains(qid)
+        let after_can = srv.handle(make_req("GET", "/chargewire/v1/sessions/$s1/statements/$qid", "", [], ""))
+        assert (try std.json.Cursor.new(after_can.body.view_of()).opt_str("state")).ok() == .Some(.Some("cancelled"))
+
+        // Async statement with Chargewire-Statement-Timeout transitions to cancelled on clock advance
+        let sub_to = srv.handle(make_req(
+            "POST",
+            "/chargewire/v1/sessions/$s1/statements",
+            "",
+            [("Prefer", "respond-async"), ("Chargewire-Statement-Timeout", "1000")],
+            "{\"sql\":\"SELECT RANGE(100000000000)\"}",
+        ))
+        let qid_to = ((try std.json.Cursor.new(sub_to.body.view_of()).opt_str("statement_id")).ok() ?? .None) ?? ""
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let poll_to = srv.handle(make_req("GET", "/chargewire/v1/sessions/$s1/statements/$qid_to", "", [], ""))
+        assert poll_to.status == 200u16
+        assert (try std.json.Cursor.new(poll_to.body.view_of()).opt_str("state")).ok() == .Some(.Some("cancelled"))
+        assert (try std.json.Cursor.new(poll_to.body.view_of()).opt_str("cancel_reason")).ok() == .Some(.Some("timeout"))
+        assert_problem(srv.handle(make_req("GET", "/chargewire/v1/sessions/$s1/statements/$qid_to/result", "", [], "")), 409u16, "statement_timeout")
+
+        // Synchronous wait + timeout -> immediate 409 statement_timeout
+        let sync_to = srv.handle(make_req(
+            "POST",
+            "/chargewire/v1/sessions/$s1/statements",
+            "",
+            [("Prefer", "wait=30"), ("Chargewire-Statement-Timeout", "250")],
+            "{\"sql\":\"SELECT RANGE(100000000000)\"}",
+        ))
+        assert_problem(sync_to, 409u16, "statement_timeout")
+        assert (try std.json.Cursor.new(sync_to.body.view_of()).opt_str("cancel_reason")).ok() == .Some(.Some("timeout"))
+
+        // Runtime execution error -> 422 execution_error + failed statement doc
+        let fail_r = srv.handle(make_req("POST", "/chargewire/v1/sessions/$s1/statements", "", [("Accept", MEDIA_ARROW)], "{\"sql\":\"SELECT FAIL_EXEC\"}"))
+        assert_problem(fail_r, 422u16, "execution_error")
+        let qid_err = resp_header(fail_r, "Chargewire-Statement-Id") ?? ""
+        assert qid_err.starts_with("q_")
+        let err_doc = srv.handle(make_req("GET", "/chargewire/v1/sessions/$s1/statements/$qid_err", "", [], ""))
+        assert err_doc.status == 200u16
+        assert (try std.json.Cursor.new(err_doc.body.view_of()).opt_str("state")).ok() == .Some(.Some("failed"))
+        assert_problem(srv.handle(make_req("GET", "/chargewire/v1/sessions/$s1/statements/$qid_err/result", "", [], "")), 422u16, "execution_error")
+
+        // Delete statement
+        assert srv.handle(make_req("DELETE", "/chargewire/v1/sessions/$s1/statements/$qid_err", "", [], "")).status == 204u16
+        assert_problem(srv.handle(make_req("GET", "/chargewire/v1/sessions/$s1/statements/$qid_err", "", [], "")), 404u16, "statement_not_found")
+    }
+}
+
+// ============================================================================
+// 8. Rich Arrow IPC Codec: Every Type (Primitives, Decimal128, Interval, List,
+//    Struct, Map, LargeUtf8, Time64, Timestamp(tz), Null) + LZ4/Zstd
+// ============================================================================
+
+test "chargewire rich arrow ipc codec all types including decimal128 interval list struct map zstd" {
+    let schema = Schema.new([
+        ColumnSpec.with_logical("c_i8", .Int8, true),
+        ColumnSpec.with_logical("c_i16", .Int16, true),
+        ColumnSpec.with_logical("c_i32", .Int32, true),
+        ColumnSpec.with_logical("c_i64", .Int64, true),
+        ColumnSpec.with_logical("c_u8", .UInt8, true),
+        ColumnSpec.with_logical("c_u16", .UInt16, true),
+        ColumnSpec.with_logical("c_u32", .UInt32, true),
+        ColumnSpec.with_logical("c_u64", .UInt64, true),
+        ColumnSpec.with_logical("c_f32", .Float32, true),
+        ColumnSpec.with_logical("c_f64", .Float64, true),
+        ColumnSpec.with_logical("c_bool", .Bool, true),
+        ColumnSpec.with_logical("c_utf8", .Utf8, true),
+        ColumnSpec.with_logical("c_lutf8", .LargeUtf8, true),
+        ColumnSpec.with_logical("c_bin", .Binary, true),
+        ColumnSpec.with_logical("c_date", .Date32, true),
+        ColumnSpec.with_logical("c_time", .Time64Us, true),
+        ColumnSpec.with_logical("c_ts", .Timestamp { unit: .Microsecond, timezone: .Some("UTC") }, true),
+        ColumnSpec.with_logical("c_dec", .Decimal128 { precision: 10u8, scale: 2i8 }, true),
+        ColumnSpec.with_logical("c_iv", .IntervalMdn, true),
+        ColumnSpec.with_logical("c_list", .List { item: Box.new(.Int32) }, true),
+        ColumnSpec.with_logical(
+            "c_struct",
+            .Struct { fields: [StructField { name: "x", ty: .Int32 }, StructField { name: "y", ty: .Utf8 }] },
+            true,
+        ),
+        ColumnSpec.with_logical(
+            "c_map",
+            .Map { key: Box.new(.Utf8), value: Box.new(.Int32), keys_sorted: true },
+            true,
+        ),
+        ColumnSpec.with_logical("c_null", .Null, true),
+    ])
+
+    let rows: Vec<Vec<Value>> = [
+        [
+            .Int64(-120),
+            .Int64(-30000),
+            .Int64(-1_000_000),
+            .Int64(-9_000_000_000),
+            .Int64(250),
+            .Int64(60000),
+            .Int64(3_000_000_000),
+            .Int64(9_000_000_000),
+            .Float64(1.5),
+            .Float64(3.141592653589793),
+            .Bool(true),
+            .Varchar("hello"),
+            .Varchar("large_utf8_payload_🦀"),
+            .Blob([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]),
+            .Date(20000),
+            .Varchar("45296000000"),
+            .Timestamp(1_700_000_000_123_456),
+            .Float64(123.45),
+            .Varchar("1 year 2 months 3 days 00:00:04.5"),
+            .Varchar("[10, 20, null, 30]"),
+            .Varchar("{\"x\": 7, \"y\": \"ok\"}"),
+            .Varchar("{\"a\": 1, \"b\": 2}"),
+            .Null,
+        ],
+        [
+            .Null, .Null, .Null, .Null,
+            .Null, .Null, .Null, .Null,
+            .Null, .Null, .Null, .Null,
+            .Null, .Null, .Null, .Null,
+            .Null, .Null, .Null, .Null,
+            .Null, .Null, .Null,
+        ],
+    ]
+    let batch = RowBatch.from_rows(schema.columns.view_of(), rows.view_of())
+
+    for codec in ["none", "lz4_frame", "zstd"] {
+        let encoded = (try encode_arrow_stream(schema, [batch.clone()], codec)).ok() ?? []
+        assert encoded.len() >= 16u64
+        let (out_as, out_sch, out_bs) = (try decode_arrow_stream_with_schema(encoded.view_of())).ok()
+            ?? (arrow.Schema.new([]), Schema.new([]), [])
+        assert out_as.num_fields() == 23u64
+        assert out_bs.len() == 1u64 && out_bs[0u64].row_count == 2u64
+
+        // Verify exact Arrow types survived wire encoding/decoding!
+        assert out_as.fields[0u64].data_type == arrow.DataType.Int8
+        assert out_as.fields[1u64].data_type == arrow.DataType.Int16
+        assert out_as.fields[2u64].data_type == arrow.DataType.Int32
+        assert out_as.fields[3u64].data_type == arrow.DataType.Int64
+        assert out_as.fields[4u64].data_type == arrow.DataType.UInt8
+        assert out_as.fields[5u64].data_type == arrow.DataType.UInt16
+        assert out_as.fields[6u64].data_type == arrow.DataType.UInt32
+        assert out_as.fields[7u64].data_type == arrow.DataType.UInt64
+        assert out_as.fields[8u64].data_type == arrow.DataType.Float32
+        assert out_as.fields[9u64].data_type == arrow.DataType.Float64
+        assert out_as.fields[10u64].data_type == arrow.DataType.Boolean
+        assert out_as.fields[11u64].data_type == arrow.DataType.Utf8
+        assert out_as.fields[12u64].data_type == arrow.DataType.LargeUtf8
+        assert out_as.fields[13u64].data_type == arrow.DataType.Binary
+        assert out_as.fields[14u64].data_type == arrow.DataType.Date32
+        assert out_as.fields[15u64].data_type == arrow.DataType.Time64 { unit: .Microsecond }
+        assert out_as.fields[16u64].data_type == arrow.DataType.Timestamp { unit: .Microsecond, timezone: .Some("UTC") }
+        assert out_as.fields[17u64].data_type == arrow.DataType.Decimal128 { precision: 10u8, scale: 2i8 }
+        assert field_interval_kind(out_as.fields[18u64]) == .Some(CW_INTERNAL_INTERVAL_MDN)
+        assert out_as.fields[19u64].data_type is .List { .. }
+        assert out_as.fields[20u64].data_type is .Struct { .. }
+        assert field_map_keys_sorted(out_as.fields[21u64]) == .Some(true)
+        assert out_as.fields[22u64].data_type == arrow.DataType.Null
+
+        // Verify values on row 0 and NULLs on row 1!
+        let b0 = out_bs[0u64]
+        assert b0.get_value(0u64, 0u64).equals(.Int64(-120))
+        assert b0.get_value(12u64, 0u64).equals(.Varchar("large_utf8_payload_🦀"))
+        assert b0.get_value(13u64, 0u64).equals(.Blob([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]))
+        assert b0.get_value(14u64, 0u64).equals(.Date(20000))
+        assert b0.get_value(15u64, 0u64).equals(.Varchar("45296000000"))
+        assert b0.get_value(16u64, 0u64).equals(.Timestamp(1_700_000_000_123_456))
+        assert b0.get_value(17u64, 0u64).equals(.Float64(123.45))
+        assert b0.get_value(18u64, 0u64).equals(.Varchar("1 year 2 months 3 days 00:00:04.5"))
+        assert b0.get_value(19u64, 0u64).equals(.Varchar("[10,20,null,30]"))
+        assert b0.get_value(20u64, 0u64).equals(.Varchar("{\"x\":7,\"y\":\"ok\"}"))
+        assert b0.get_value(21u64, 0u64).equals(.Varchar("{\"a\":1,\"b\":2}"))
+        for ci in 0..23u64 {
+            assert b0.get_value(ci, 1u64).is_null()
+        }
+
+        // Verify LogicalType round-trip through out_sch!
+        assert out_sch.columns[17u64].logical_type == .Some(.Decimal128 { precision: 10u8, scale: 2i8 })
+        assert out_sch.columns[18u64].logical_type == .Some(.IntervalMdn)
+        assert out_sch.columns[21u64].logical_type == .Some(.Map {
+            key: Box.new(.Utf8)
+            value: Box.new(.Int32)
+            keys_sorted: true
+        })
+    }
+}
+
+// ============================================================================
+// 9. Streamed Split Partitions, Session Cancel, Schema Mismatch, Basic Toggle,
+//    Rich Decimal128/List/Map Ingest->Query Round-Trip
+// ============================================================================
+
+test "chargewire streamed partitions session cancel schema mismatch replace ingest and rich roundtrip" {
+    let mem = MemoryBackendHandle.new()
+    defer MemoryBackendHandle.release(move mem)
+    let cfg = test_config()
+    cfg.allow_basic_auth = false
+    let srv = Server.new(cfg)
+
+    provide {
+        SqlBackend.Memory(move mem.inner.share()),
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+    } {
+        // Basic auth disabled -> 401 invalid_token
+        let b64 = std.enc.base64_str(std.bytes.of_str("admin:s3:cret_password").view_of(), std.enc.Base64.Standard)
+        assert_problem(
+            srv.handle(make_req("POST", "/chargewire/v1/sessions", "", [("Authorization", "Basic $b64")], "{}")),
+            401u16,
+            "invalid_token",
+        )
+
+        let tok = login_token(mut srv, "admin", "s3:cret_password")
+        let auth = ("Authorization", "Bearer $tok")
+        let sid = create_session(mut srv, tok, "{}")
+
+        // Small result with Chargewire-Result-Partitions: 8 stays in 1 partition (no partition headers emitted)
+        let small = srv.handle(make_req(
+            "POST",
+            "/chargewire/v1/sessions/$sid/statements",
+            "",
+            [auth.clone(), ("Accept", MEDIA_ARROW), ("Chargewire-Result-Partitions", "8")],
+            "{\"sql\":\"SELECT 42 AS answer\"}",
+        ))
+        assert small.status == 200u16
+        assert resp_header(small, "Chargewire-Result-Partitions").is_none()
+        assert resp_header(small, "Chargewire-Result-Order").is_none()
+
+        // Streamed multi-partition query: partition 0 inline + partition 1 fetched once (unretained)
+        let split = srv.handle(make_req(
+            "POST",
+            "/chargewire/v1/sessions/$sid/statements",
+            "",
+            [auth.clone(), ("Accept", MEDIA_ARROW), ("Chargewire-Result-Partitions", "2"), ("Chargewire-Result-Order", "any")],
+            "{\"sql\":\"SELECT RANGE(5000)\"}",
+        ))
+        assert split.status == 200u16
+        assert resp_header(split, "Chargewire-Result-Partitions") == .Some("2")
+        assert resp_header(split, "Chargewire-Result-Order") == .Some("any")
+        let qid_split = resp_header(split, "Chargewire-Statement-Id") ?? ""
+        assert srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/statements/$qid_split/result", "partition=1", [auth.clone()], "")).status == 200u16
+        assert_problem(
+            srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/statements/$qid_split/result", "partition=1", [auth.clone()], "")),
+            409u16,
+            "result_not_resumable",
+        )
+
+        // Session-wide cancel cancels all active running statements
+        let r1 = srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/statements", "", [auth.clone(), ("Prefer", "respond-async")], "{\"sql\":\"SELECT RANGE(100000000000)\"}"))
+        let q1 = ((try std.json.Cursor.new(r1.body.view_of()).opt_str("statement_id")).ok() ?? .None) ?? ""
+        let sc = srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/cancel", "", [auth.clone()], ""))
+        assert sc.status == 202u16
+        assert std.text.from_utf8_lossy(sc.body.view_of()).contains(q1)
+
+        // Partitioned ingest schema mismatch fails whole ingest
+        let op = srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/ingests", "", [auth.clone()], "{\"table\":\"pi_mm\",\"mode\":\"create\"}"))
+        let iid = ((try std.json.Cursor.new(op.body.view_of()).opt_str("ingest_id")).ok() ?? .None) ?? ""
+        let sc_a = Schema.new([ColumnSpec.new("a", .Int64)])
+        let sc_b = Schema.new([ColumnSpec.new("other", .Int64)])
+        let st_a = (try encode_arrow_stream(sc_a, [RowBatch.from_columns([ColumnVector.from_i64([1])])], "none")).ok() ?? []
+        let st_b = (try encode_arrow_stream(sc_b, [RowBatch.from_columns([ColumnVector.from_i64([2])])], "none")).ok() ?? []
+        assert srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingests/$iid/parts/0", "", [auth.clone(), ("Content-Type", MEDIA_ARROW)], st_a.clone())).status == 200u16
+        assert_problem(
+            srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingests/$iid/parts/1", "", [auth.clone(), ("Content-Type", MEDIA_ARROW)], move st_b)),
+            400u16,
+            "bad_request",
+        )
+        let g_mm = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/ingests/$iid", "", [auth.clone()], ""))
+        assert (try std.json.Cursor.new(g_mm.body.view_of()).opt_str("state")).ok() == .Some(.Some("failed"))
+
+        // Rich Decimal128 + List<Int32> + Map<Utf8, Int32> bulk ingest (create_append & replace) -> SELECT * preserves exact Arrow types!
+        let rich_sc = Schema.new([
+            ColumnSpec.with_logical("d", .Decimal128 { precision: 10u8, scale: 2i8 }, true),
+            ColumnSpec.with_logical("l", .List { item: Box.new(.Int32) }, true),
+            ColumnSpec.with_logical("m", .Map { key: Box.new(.Utf8), value: Box.new(.Int32), keys_sorted: false }, true),
+        ])
+        let rich_b = RowBatch.from_rows(
+            rich_sc.columns.view_of(),
+            [
+                [.Float64(123.45), .Varchar("[1,2]"), .Varchar("{\"k\":7}")],
+                [.Null, .Null, .Null],
+            ],
+        )
+        let rich_stream = (try encode_arrow_stream(rich_sc, [move rich_b], "zstd")).ok() ?? []
+        assert srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingest", "table=rich_rt&mode=create_append", [auth.clone(), ("Content-Type", MEDIA_ARROW)], rich_stream.clone())).status == 200u16
+        assert srv.handle(make_bin_req("POST", "/chargewire/v1/sessions/$sid/ingest", "table=rich_rt&mode=replace", [auth.clone(), ("Content-Type", MEDIA_ARROW)], move rich_stream)).status == 200u16
+
+        let sel_r = srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/statements", "", [auth.clone(), ("Accept", MEDIA_ARROW)], "{\"sql\":\"SELECT * FROM rich_rt\"}"))
+        assert sel_r.status == 200u16
+        let (sel_as, _, sel_bs) = (try decode_arrow_stream_with_schema(sel_r.body.view_of())).ok()
+            ?? (arrow.Schema.new([]), Schema.new([]), [])
+        assert sel_as.fields[0u64].data_type == arrow.DataType.Decimal128 { precision: 10u8, scale: 2i8 }
+        assert sel_as.fields[1u64].data_type is .List { .. }
+        assert field_map_keys_sorted(sel_as.fields[2u64]) == .Some(false)
+        assert sel_bs.len() == 1u64 && sel_bs[0u64].row_count == 2u64
+        assert sel_bs[0u64].get_value(0u64, 0u64).equals(.Float64(123.45))
+        assert sel_bs[0u64].get_value(1u64, 0u64).equals(.Varchar("[1,2]"))
+        assert sel_bs[0u64].get_value(2u64, 0u64).equals(.Varchar("{\"k\":7}"))
+        assert sel_bs[0u64].get_value(0u64, 1u64).is_null()
+    }
+}
+
+// ============================================================================
+// 10. Custom Engine-Agnostic `SqlBackend` Layer & Custom Session Options
+// ============================================================================
+
+priv layer CustomBackend: SqlBackend {
+    fn server_info() -> ServerInfo {
+        ServerInfo { server_name: "custom-engine", server_version: "2.0.0" }
+    }
+
+    fn apply_custom_option(ctx: SessionContext, key: str, value_json: str) fails { Error } {
+        let _ = ctx
+        if key == "app_mode" {
+            if value_json == "\"fast\"" || value_json == "\"safe\"" {
+                return
+            }
+            fail .InvalidOption { option: "app_mode", message: "app_mode must be 'fast' or 'safe'" }
+        }
+        fail .UnknownOption { option: key.clone(), message: "Unknown session option '$key'" }
+    }
+
+    fn execute(ctx: SessionContext, sql: str, is_async: bool, timeout_ms: Option<u64>) -> ExecResult fails { Error } {
+        let _ = is_async
+        let _ = timeout_ms
+        let mode = ctx.custom_options.lookup("app_mode") ?? "\"default\""
+        let sch = Schema.new([ColumnSpec.new("echo", .Varchar), ColumnSpec.new("mode", .Varchar)])
+        let b = RowBatch.from_columns([ColumnVector.from_str([sql.clone()]), ColumnVector.from_str([move mode])])
+        ExecResult.rows(move sch, [move b])
+    }
+
+    fn prepare(ctx: SessionContext, sql: str) -> PrepareInfo fails { Error } {
+        let _ = ctx
+        let _ = sql
+        PrepareInfo {
+            parameter_schema: arrow.Schema.new([])
+            result_kind: .Some(.Rows)
+            result_schema: .Some(arrow.Schema.new([arrow.Field.new("echo", arrow.DataType.Utf8, false)]))
+        }
+    }
+
+    fn ingest(
+        ctx: SessionContext,
+        target: IngestTarget,
+        arrow_schema: arrow.Schema,
+        schema: Schema,
+        batches: [RowBatch],
+    ) -> u64 fails { Error } {
+        let _ = ctx
+        let _ = target
+        let _ = arrow_schema
+        let _ = schema
+        let total: u64 = 0
+        for b in batches { total += b.row_count }
+        total
+    }
+}
+
+test "chargewire custom sql backend layer and custom session options" {
+    let cfg = test_config()
+    cfg.no_auth = true
+    let srv = Server.new(cfg)
+
+    provide {
+        CustomBackend,
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+    } {
+        assert_problem(
+            srv.handle(make_req("POST", "/chargewire/v1/sessions", "", [], "{\"options\":{\"app_mode\":\"invalid\"}}")),
+            400u16,
+            "invalid_option_value",
+        )
+        let sid = create_session(mut srv, "", "{\"options\":{\"app_mode\":\"fast\"}}")
+        let resp = srv.handle(make_req("POST", "/chargewire/v1/sessions/$sid/statements", "", [("Accept", MEDIA_ARROW)], "{\"sql\":\"PING\"}"))
+        assert resp.status == 200u16
+        let (_, bs) = (try decode_arrow_stream_strict(resp.body.view_of())).ok() ?? (Schema.new([]), [])
+        assert bs[0u64].get_value(0u64, 0u64).equals(.Varchar("PING"))
+        assert bs[0u64].get_value(1u64, 0u64).equals(.Varchar("\"fast\""))
+
+        let si = srv.handle(make_req("GET", "/chargewire/v1/sessions/$sid/metadata/server-info", "", [], ""))
+        assert (try std.json.Cursor.new(si.body.view_of()).opt_str("server_name")).ok() == .Some(.Some("custom-engine"))
+    }
+}

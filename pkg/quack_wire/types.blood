@@ -1,0 +1,1025 @@
+namespace quack_wire
+
+// ============================================================================
+// DuckDB Quack v3 Standalone Wire Types & Columnar Batch Model
+// Pure Blood, zero dependencies, zero `unsafe`, zero FFI (`caps: []`).
+// ============================================================================
+
+/// Object terminator field ID written at the end of every serialized DuckDB object.
+pub const TERMINATOR_FIELD_ID: u16 = 0xFFFF
+
+/// Sentinel value encoding an unset `optional_idx` (`DConstants::INVALID_INDEX`).
+pub const INVALID_INDEX: u64 = std.u64.MAX
+
+/// Standard DuckDB vectorized chunk size (`STANDARD_VECTOR_SIZE = 2048`).
+pub const STANDARD_VECTOR_SIZE: u64 = 2048
+
+// --- DuckDB LogicalTypeId values (src/include/duckdb/common/types.hpp) ---
+pub const TYPE_ID_INVALID: u8 = 0
+pub const TYPE_ID_SQLNULL: u8 = 1
+pub const TYPE_ID_UNKNOWN: u8 = 2
+pub const TYPE_ID_ANY: u8 = 3
+pub const TYPE_ID_BOOLEAN: u8 = 10
+pub const TYPE_ID_TINYINT: u8 = 11
+pub const TYPE_ID_SMALLINT: u8 = 12
+pub const TYPE_ID_INTEGER: u8 = 13
+pub const TYPE_ID_BIGINT: u8 = 14
+pub const TYPE_ID_DATE: u8 = 15
+pub const TYPE_ID_TIME: u8 = 16
+pub const TYPE_ID_TIMESTAMP_SEC: u8 = 17
+pub const TYPE_ID_TIMESTAMP_MS: u8 = 18
+pub const TYPE_ID_TIMESTAMP: u8 = 19
+pub const TYPE_ID_TIMESTAMP_NS: u8 = 20
+pub const TYPE_ID_DECIMAL: u8 = 21
+pub const TYPE_ID_FLOAT: u8 = 22
+pub const TYPE_ID_DOUBLE: u8 = 23
+pub const TYPE_ID_CHAR: u8 = 24
+pub const TYPE_ID_VARCHAR: u8 = 25
+pub const TYPE_ID_BLOB: u8 = 26
+pub const TYPE_ID_INTERVAL: u8 = 27
+pub const TYPE_ID_UTINYINT: u8 = 28
+pub const TYPE_ID_USMALLINT: u8 = 29
+pub const TYPE_ID_UINTEGER: u8 = 30
+pub const TYPE_ID_UBIGINT: u8 = 31
+pub const TYPE_ID_TIMESTAMP_TZ: u8 = 32
+pub const TYPE_ID_TIMESTAMP_TZ_NS: u8 = 33
+pub const TYPE_ID_TIME_TZ: u8 = 34
+pub const TYPE_ID_TIME_NS: u8 = 35
+pub const TYPE_ID_BIT: u8 = 36
+pub const TYPE_ID_BIGNUM: u8 = 39
+pub const TYPE_ID_UHUGEINT: u8 = 49
+pub const TYPE_ID_HUGEINT: u8 = 50
+pub const TYPE_ID_UUID: u8 = 54
+pub const TYPE_ID_GEOMETRY: u8 = 60
+pub const TYPE_ID_STRUCT: u8 = 100
+pub const TYPE_ID_LIST: u8 = 101
+pub const TYPE_ID_MAP: u8 = 102
+pub const TYPE_ID_ENUM: u8 = 104
+pub const TYPE_ID_UNION: u8 = 107
+pub const TYPE_ID_ARRAY: u8 = 108
+pub const TYPE_ID_VARIANT: u8 = 109
+pub const TYPE_ID_TUPLE: u8 = 110
+
+// --- DuckDB LogicalTypeInfoType values ---
+pub const TYPE_INFO_INVALID: u8 = 0
+pub const TYPE_INFO_GENERIC: u8 = 1
+pub const TYPE_INFO_DECIMAL: u8 = 2
+pub const TYPE_INFO_STRING: u8 = 3
+pub const TYPE_INFO_LIST: u8 = 4
+pub const TYPE_INFO_STRUCT: u8 = 5
+pub const TYPE_INFO_ENUM: u8 = 6
+pub const TYPE_INFO_UNBOUND: u8 = 7
+pub const TYPE_INFO_LEGACY_AGGREGATE_STATE: u8 = 8
+pub const TYPE_INFO_ARRAY: u8 = 9
+pub const TYPE_INFO_ANY: u8 = 10
+pub const TYPE_INFO_INTEGER_LITERAL: u8 = 11
+pub const TYPE_INFO_TEMPLATE: u8 = 12
+pub const TYPE_INFO_GEO: u8 = 13
+
+// --- DuckDB VectorType values ---
+pub const VECTOR_TYPE_FLAT: u8 = 0
+pub const VECTOR_TYPE_FSST: u8 = 1
+pub const VECTOR_TYPE_CONSTANT: u8 = 2
+pub const VECTOR_TYPE_DICTIONARY: u8 = 3
+pub const VECTOR_TYPE_SEQUENCE: u8 = 4
+pub const VECTOR_TYPE_SHREDDED: u8 = 5
+
+// ============================================================================
+// Typed Wire Codec Error
+// ============================================================================
+
+/// Wire serialization / deserialization error.
+@derive(Eq, Show)
+pub enum Error {
+    UnexpectedEof { needed: u64, remaining: u64 }
+    FieldMismatch { expected: u16, got: u16 }
+    ExpectedTerminator { got: u16 }
+    Overflow { message: str }
+    InvalidValue { message: str }
+    UnsupportedType { type_id: u8 }
+}
+
+/// Human-readable description of a wire decoding error.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .UnexpectedEof { needed, remaining } => {
+            "unexpected EOF decoding quack wire payload: needed $needed bytes, only $remaining remaining"
+        }
+        .FieldMismatch { expected, got } => {
+            "field id mismatch decoding quack wire payload: expected $expected, got $got"
+        }
+        .ExpectedTerminator { got } => {
+            "expected object terminator (0xFFFF) decoding quack wire payload, got field id $got"
+        }
+        .Overflow { message } => "overflow decoding quack wire payload: $message"
+        .InvalidValue { message } => "invalid value in quack wire payload: $message"
+        .UnsupportedType { type_id } => "unsupported DuckDB LogicalTypeId $type_id in quack wire payload"
+    }
+}
+
+// ============================================================================
+// DuckDB 128-bit HugeInt & UUID Formatting
+// ============================================================================
+
+/// DuckDB 128-bit signed integer (`hugeint_t`: `upper: i64`, `lower: u64`).
+/// Used on the wire for `query_uuid` and 128-bit `HUGEINT` / `DECIMAL` / `UUID` values.
+@derive(Copy, Eq, Hash, Show)
+pub struct HugeInt {
+    pub upper: i64 = 0
+    pub lower: u64 = 0
+}
+
+pub fn HugeInt.zero() -> HugeInt {
+    HugeInt { upper: 0, lower: 0 }
+}
+
+pub fn HugeInt.is_zero(h: HugeInt) -> bool {
+    h.upper == 0 && h.lower == 0
+}
+
+priv fn hex_nibble_upper(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn hex_nibble_lower(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+priv fn push_u64_hex_upper(mut out: std.bytes.Bytes, v: u64) {
+    let shift: u64 = 60
+    loop {
+        let nib = ((v >> shift) & 0xF).to_u8()
+        out.push_byte(hex_nibble_upper(nib))
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+/// Deterministic 32-character uppercase hex key for `HugeInt` (suitable for `Map` keys).
+pub fn HugeInt.to_hex_key(h: HugeInt) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    push_u64_hex_upper(mut out, h.upper.to_u64())
+    push_u64_hex_upper(mut out, h.lower)
+    out.to_str() ?? "00000000000000000000000000000000"
+}
+
+/// Format a DuckDB `UUID` (stored as `hugeint_t` with MSB of `upper` flipped) as `8-4-4-4-12`.
+@overflow(wrap)
+pub fn format_uuid(upper_raw: i64, lower: u64) -> str {
+    let hi = upper_raw.to_u64() ^ 0x8000_0000_0000_0000u64
+    let lo = lower
+    let out = std.bytes.Bytes.with_capacity(36)
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0..8 {
+        bytes[i] = ((hi >> ((7 - i) * 8)) & 0xFF).to_u8()
+    }
+    for i in 0..8 {
+        bytes[8 + i] = ((lo >> ((7 - i) * 8)) & 0xFF).to_u8()
+    }
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        let b = bytes[i]
+        out.push_byte(hex_nibble_lower((b >> 4) & 0x0F))
+        out.push_byte(hex_nibble_lower(b & 0x0F))
+    }
+    out.to_str() ?? ""
+}
+
+// ============================================================================
+// Column Types, Wire Logical Types & Schema Specs
+// ============================================================================
+
+/// Standalone columnar storage type for values carried in a `ColumnVector`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ColumnType {
+    Null
+    Bool
+    Int64
+    Float64
+    Varchar
+    Date
+    Timestamp
+    Blob
+}
+
+/// Canonical SQL label for a `ColumnType`.
+pub fn ColumnType.label(t: ColumnType) -> str {
+    match t {
+        .Null => "NULL"
+        .Bool => "BOOLEAN"
+        .Int64 => "BIGINT"
+        .Float64 => "DOUBLE"
+        .Varchar => "VARCHAR"
+        .Date => "DATE"
+        .Timestamp => "TIMESTAMP"
+        .Blob => "BLOB"
+    }
+}
+
+/// Named child field inside a DuckDB `STRUCT` / `LIST` / `MAP` / `ARRAY` wire type.
+@derive(Eq, Show)
+pub struct StructField {
+    pub name: str = ""
+    pub ty: LogicalType
+}
+
+/// Full DuckDB v2.0.1 wire `LogicalType` (including `LogicalTypeInfo` metadata).
+@derive(Eq, Show)
+pub struct LogicalType {
+    pub id: u8
+    pub alias: str = ""
+    pub collation: str = ""
+    pub decimal_width: u8 = 0
+    pub decimal_scale: u8 = 0
+    pub array_size: u32 = 0
+    pub child_types: Vec<StructField> = []
+    pub enum_values: Vec<str> = []
+}
+
+pub fn LogicalType.primitive(id: u8) -> LogicalType {
+    LogicalType { id }
+}
+
+pub fn LogicalType.decimal(width: u8, scale: u8) -> LogicalType {
+    LogicalType { id: TYPE_ID_DECIMAL, decimal_width: width, decimal_scale: scale }
+}
+
+pub fn LogicalType.list(move child: LogicalType) -> LogicalType {
+    LogicalType {
+        id: TYPE_ID_LIST
+        child_types: [StructField { name: "", ty: move child }]
+    }
+}
+
+pub fn LogicalType.struct_ty(move fields: Vec<StructField>) -> LogicalType {
+    LogicalType { id: TYPE_ID_STRUCT, child_types: move fields }
+}
+
+pub fn LogicalType.map_ty(move key: LogicalType, move val: LogicalType) -> LogicalType {
+    let entry_struct = LogicalType.struct_ty([
+        StructField { name: "key", ty: move key },
+        StructField { name: "value", ty: move val },
+    ])
+    LogicalType {
+        id: TYPE_ID_MAP
+        child_types: [StructField { name: "", ty: move entry_struct }]
+    }
+}
+
+pub fn LogicalType.array_ty(move child: LogicalType, size: u32) -> LogicalType {
+    LogicalType {
+        id: TYPE_ID_ARRAY
+        array_size: size
+        child_types: [StructField { name: "", ty: move child }]
+    }
+}
+
+/// Map a `ColumnType` to its canonical DuckDB wire `LogicalType`.
+pub fn LogicalType.from_column_type(ty: ColumnType) -> LogicalType {
+    match ty {
+        .Null => LogicalType.primitive(TYPE_ID_SQLNULL)
+        .Bool => LogicalType.primitive(TYPE_ID_BOOLEAN)
+        .Int64 => LogicalType.primitive(TYPE_ID_BIGINT)
+        .Float64 => LogicalType.primitive(TYPE_ID_DOUBLE)
+        .Varchar => LogicalType.primitive(TYPE_ID_VARCHAR)
+        .Date => LogicalType.primitive(TYPE_ID_DATE)
+        .Timestamp => LogicalType.primitive(TYPE_ID_TIMESTAMP)
+        .Blob => LogicalType.primitive(TYPE_ID_BLOB)
+    }
+}
+
+/// Map a DuckDB wire `LogicalType` to a standalone columnar `ColumnType`.
+pub fn LogicalType.to_column_type(lt: LogicalType) -> ColumnType {
+    match lt.id {
+        1u8 => .Null
+        10u8 => .Bool
+        11u8 | 12u8 | 13u8 | 14u8 | 28u8 | 29u8 | 30u8 | 31u8 | 49u8 | 50u8 => .Int64
+        21u8 | 22u8 | 23u8 => .Float64
+        15u8 => .Date
+        17u8 | 18u8 | 19u8 | 20u8 | 32u8 | 33u8 => .Timestamp
+        26u8 | 60u8 => .Blob
+        _ => .Varchar
+    }
+}
+
+/// Named column descriptor pairing a column name with its wire `LogicalType`.
+@derive(Eq, Show)
+pub struct ColumnSpec {
+    pub name: str
+    pub ty: LogicalType
+}
+
+pub fn ColumnSpec.from_column_type(move name: str, ty: ColumnType) -> ColumnSpec {
+    ColumnSpec { name: move name, ty: LogicalType.from_column_type(ty) }
+}
+
+// ============================================================================
+// Scalar Values & Display Formatting
+// ============================================================================
+
+/// Scalar value carried in a `ColumnVector` or `RowBatch`.
+pub enum Value {
+    Null
+    Bool(bool)
+    Int64(i64)
+    Float64(f64)
+    Varchar(str)
+    Date(i64)
+    Timestamp(i64)
+    Blob(Vec<u8>)
+}
+
+pub fn Value.ty(v: Value) -> ColumnType {
+    match v {
+        .Null => .Null
+        .Bool(_) => .Bool
+        .Int64(_) => .Int64
+        .Float64(_) => .Float64
+        .Varchar(_) => .Varchar
+        .Date(_) => .Date
+        .Timestamp(_) => .Timestamp
+        .Blob(_) => .Blob
+    }
+}
+
+pub fn Value.is_null(v: Value) -> bool {
+    v is .Null
+}
+
+/// Exact typed equality between two `Value`s (treats NaN == NaN and compares finite floats bit-for-bit).
+pub fn Value.equals(a: Value, b: Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Int64(x) => if b is .Int64(y) { x == y } else { false }
+        .Float64(x) => if b is .Float64(y) {
+            if std.f64.is_nan(x) && std.f64.is_nan(y) {
+                true
+            } else {
+                std.f64.to_bits(x) == std.f64.to_bits(y)
+            }
+        } else {
+            false
+        }
+        .Varchar(x) => if b is .Varchar(y) { x == y } else { false }
+        .Date(x) => if b is .Date(y) { x == y } else { false }
+        .Timestamp(x) => if b is .Timestamp(y) { x == y } else { false }
+        .Blob(x) => if b is .Blob(y) { x.view_of().eq(y.view_of()) } else { false }
+    }
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'a' && c <= 'z' { out.push_byte(c - 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn format_year_4(y: i64) -> str {
+    if y < 10 { "000$y" }
+    else if y < 100 { "00$y" }
+    else if y < 1000 { "0$y" }
+    else { "$y" }
+}
+
+priv fn format_date_days(days: i64) -> str {
+    if days >= 2_147_483_647 { return "infinity" }
+    if days <= -2_147_483_647 { return "-infinity" }
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if m <= 2 { y + 1 } else { y }
+    let mm = if m < 10 { "0$m" } else { "$m" }
+    let dd = if d < 10 { "0$d" } else { "$d" }
+    if yr <= 0 {
+        let bc_yr = 1 - yr
+        return "${format_year_4(bc_yr)}-$mm-$dd (BC)"
+    }
+    "${format_year_4(yr)}-$mm-$dd"
+}
+
+priv fn format_timestamp_us(us: i64) -> str {
+    if us == 9_223_372_036_854_775_807 { return "infinity" }
+    if us <= -9_223_372_036_854_775_807 { return "-infinity" }
+    let sq = us / 1_000_000
+    let sr = us % 1_000_000
+    let sec = if sr < 0 { sq - 1 } else { sq }
+    let dq = sec / 86400
+    let dr = sec % 86400
+    let days = if dr < 0 { dq - 1 } else { dq }
+    let rem = sec - days * 86400
+    let hh = rem / 3600
+    let mm = (rem % 3600) / 60
+    let ss = rem % 60
+    let h_s = if hh < 10 { "0$hh" } else { "$hh" }
+    let m_s = if mm < 10 { "0$mm" } else { "$mm" }
+    let s_s = if ss < 10 { "0$ss" } else { "$ss" }
+    let base = "${format_date_days(days)} $h_s:$m_s:$s_s"
+    let rem_us = ((us % 1_000_000) + 1_000_000) % 1_000_000
+    if rem_us == 0 {
+        return base
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 7)
+    out.push_str(base)
+    out.push_byte('.')
+    let frac: [u8; 6] = ['0'; 6]
+    let d = rem_us
+    let div: i64 = 100_000
+    for k in 0..6 {
+        frac[k] = (48i64 + d / div).to_u8()
+        d = d % div
+        div = div / 10
+    }
+    let end: u64 = 6
+    while end > 0 && frac[end - 1] == '0' { end -= 1 }
+    for k in 0..end { out.push_byte(frac[k]) }
+    out.to_str() ?? base
+}
+
+priv fn format_blob_display(bs: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b <= 0x1F || b >= 0x7F || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('x')
+            out.push_byte(hex_nibble_upper((b >> 4) & 0x0F))
+            out.push_byte(hex_nibble_upper(b & 0x0F))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn format_f64_display(x: f64) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    if std.f64.is_infinite(x) { return if x < 0.0 { "-inf" } else { "inf" } }
+    std.text.show(x)
+}
+
+/// Format a `Value` using DuckDB display conventions.
+pub fn Value.to_display_str(v: Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int64(x) => "$x"
+        .Float64(x) => format_f64_display(x)
+        .Varchar(s) => s.clone()
+        .Date(d) => format_date_days(d)
+        .Timestamp(ts) => format_timestamp_us(ts)
+        .Blob(bs) => format_blob_display(bs.view_of())
+    }
+}
+
+priv const MAX_TS_DATE_DAYS: i64 = 106_751_991
+
+priv fn date_days_to_timestamp_us(d: i64) -> Option<i64> {
+    if d > MAX_TS_DATE_DAYS || d < -MAX_TS_DATE_DAYS { return .None }
+    .Some(d * 86_400_000_000)
+}
+
+priv fn parse_date_days(s: str) -> Option<i64> {
+    let t = s.trim()
+    let is_bc = false
+    let u = ascii_upper(t)
+    if u.ends_with("(BC)") && t.len() > 4 {
+        is_bc = true
+        let prefix: view str = t[0..(t.len() - 4)]
+        t = prefix.to_owned().trim()
+    } else if u.ends_with(" BC") && t.len() > 3 {
+        is_bc = true
+        let prefix: view str = t[0..(t.len() - 3)]
+        t = prefix.to_owned().trim()
+    }
+    let parts = t.split("-")
+    if parts.len() != 3 { return .None }
+    let raw_y = (try std.num.parse_i64(parts[0])).ok() ?? return .None
+    let m = (try std.num.parse_i64(parts[1])).ok() ?? return .None
+    let d = (try std.num.parse_i64(parts[2])).ok() ?? return .None
+    if m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    let y: i64 = if is_bc {
+        if raw_y < 1 || raw_y > 5_877_642 { return .None }
+        1 - raw_y
+    } else {
+        if raw_y < -5_877_642 || raw_y > 5_881_580 { return .None }
+        raw_y
+    }
+    let yr = if m <= 2 { y - 1 } else { y }
+    let era = if yr >= 0 { yr / 400 } else { (yr - 399) / 400 }
+    let yoe = yr - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    if days < -2_147_483_646 || days > 2_147_483_646 { return .None }
+    .Some(days)
+}
+
+/// Cast a scalar `Value` to `target` `ColumnType` (returns `.Null` when conversion fails).
+pub fn Value.cast_to(v: Value, target: ColumnType) -> Value {
+    if v is .Null || target is .Null { return .Null }
+    match target {
+        .Bool => match v {
+            .Bool(b) => .Bool(b)
+            .Int64(i) => .Bool(i != 0)
+            .Float64(f) => .Bool(f != 0.0)
+            .Varchar(s) => {
+                let u = ascii_upper(s.trim())
+                if u == "TRUE" || u == "T" || u == "1" || u == "YES" {
+                    .Bool(true)
+                } else if u == "FALSE" || u == "F" || u == "0" || u == "NO" {
+                    .Bool(false)
+                } else {
+                    .Null
+                }
+            }
+            _ => .Null
+        }
+        .Int64 => match v {
+            .Int64(i) => .Int64(i)
+            .Bool(b) => .Int64(if b { 1 } else { 0 })
+            .Float64(f) => {
+                if std.f64.is_nan(f) || std.f64.is_infinite(f) { return .Null }
+                let r = if f >= 0.0 { f + 0.5 } else { f - 0.5 }
+                if r >= 9223372036854775808.0 || r < -9223372036854775808.0 { return .Null }
+                .Int64(r.to_i64())
+            }
+            .Date(d) => .Int64(d)
+            .Timestamp(ts) => .Int64(ts)
+            .Varchar(s) => {
+                let t = s.trim()
+                if (try std.num.parse_i64(t)).ok() is .Some(i) {
+                    .Int64(i)
+                } else if (try std.num.parse_f64(t)).ok() is .Some(f) {
+                    if std.f64.is_nan(f) || std.f64.is_infinite(f)
+                        || f >= 9223372036854775808.0 || f < -9223372036854775808.0
+                    {
+                        .Null
+                    } else {
+                        .Int64(f.to_i64())
+                    }
+                } else {
+                    .Null
+                }
+            }
+            _ => .Null
+        }
+        .Float64 => match v {
+            .Float64(f) => .Float64(f)
+            .Int64(i) => .Float64(i.to_f64())
+            .Bool(b) => .Float64(if b { 1.0 } else { 0.0 })
+            .Varchar(s) => {
+                if (try std.num.parse_f64(s.trim())).ok() is .Some(f) {
+                    .Float64(f)
+                } else {
+                    .Null
+                }
+            }
+            _ => .Null
+        }
+        .Varchar => .Varchar(v.to_display_str())
+        .Date => match v {
+            .Date(d) => .Date(d)
+            .Int64(i) => .Date(i)
+            .Timestamp(ts) => .Date(ts / 86_400_000_000)
+            .Varchar(s) => match parse_date_days(s) {
+                .Some(d) => .Date(d)
+                .None => .Null
+            }
+            _ => .Null
+        }
+        .Timestamp => match v {
+            .Timestamp(ts) => .Timestamp(ts)
+            .Date(d) => match date_days_to_timestamp_us(d) {
+                .Some(us) => .Timestamp(us)
+                .None => .Null
+            }
+            .Int64(i) => .Timestamp(i)
+            .Varchar(s) => match parse_date_days(s) {
+                .Some(d) => match date_days_to_timestamp_us(d) {
+                    .Some(us) => .Timestamp(us)
+                    .None => .Null
+                }
+                .None => .Null
+            }
+            _ => .Null
+        }
+        .Blob => match v {
+            .Blob(b) => .Blob(b.clone())
+            .Varchar(s) => .Blob(std.bytes.of_str(s))
+            _ => .Blob(std.bytes.of_str(v.to_display_str()))
+        }
+        .Null => .Null
+    }
+}
+
+// ============================================================================
+// ValidityMask, ColumnVector, Column & RowBatch
+// ============================================================================
+
+/// Packed 64-bit validity bitmap with a zero-allocation fast path when all rows are non-NULL.
+pub struct ValidityMask {
+    pub all_valid: bool = true
+    pub bits: Vec<u64> = []
+}
+
+pub fn ValidityMask.all_valid_mask() -> ValidityMask {
+    ValidityMask { all_valid: true, bits: [] }
+}
+
+pub fn ValidityMask.ensure_allocated(mut m: ValidityMask, len: u64) {
+    if !m.all_valid {
+        let want_words = (len + 63) / 64
+        if want_words > m.bits.len() {
+            m.bits.reserve(want_words - m.bits.len())
+            while m.bits.len() < want_words {
+                m.bits.push(std.u64.MAX)
+            }
+        }
+        return
+    }
+    let words = (len + 63) / 64
+    m.bits = Vec.with_capacity(words)
+    for _i in 0..words {
+        m.bits.push(std.u64.MAX)
+    }
+    m.all_valid = false
+}
+
+pub fn ValidityMask.is_valid(m: ValidityMask, row: u64) -> bool {
+    if m.all_valid { return true }
+    let w = row >> 6
+    if w >= m.bits.len() { return true }
+    ((m.bits[w] >> (row & 63)) & 1) != 0
+}
+
+pub fn ValidityMask.set_null(mut m: ValidityMask, row: u64, total_len: u64) {
+    let cap = std.num.max(total_len, row + 1)
+    m.ensure_allocated(cap)
+    let w = row >> 6
+    let bit = 1u64 << (row & 63)
+    m.bits[w] = m.bits[w] & (~bit)
+}
+
+pub fn ValidityMask.set_valid(mut m: ValidityMask, row: u64) {
+    if m.all_valid { return }
+    let w = row >> 6
+    if w >= m.bits.len() { return }
+    let bit = 1u64 << (row & 63)
+    m.bits[w] = m.bits[w] | bit
+}
+
+pub fn ValidityMask.count_valid(m: ValidityMask, len: u64) -> u64 {
+    if m.all_valid { return len }
+    let full_words = len >> 6
+    let count: u64 = 0
+    for w in 0..full_words {
+        if w < m.bits.len() {
+            count += m.bits[w].popcount()
+        } else {
+            count += 64
+        }
+    }
+    let rem = len & 63
+    if rem > 0 {
+        if full_words < m.bits.len() {
+            let mask = (1u64 << rem) - 1
+            count += (m.bits[full_words] & mask).popcount()
+        } else {
+            count += rem
+        }
+    }
+    count
+}
+
+/// Typed columnar array with packed validity bitmap.
+pub struct ColumnVector {
+    pub ty: ColumnType
+    pub len: u64 = 0
+    pub validity: ValidityMask = ValidityMask.all_valid_mask()
+    pub bools: Vec<u8> = []
+    pub ints: Vec<i64> = []
+    pub floats: Vec<f64> = []
+    pub strs: Vec<str> = []
+    pub blobs: Vec<Vec<u8>> = []
+}
+
+pub fn ColumnVector.with_capacity(ty: ColumnType, cap: u64) -> ColumnVector {
+    let col = ColumnVector { ty }
+    match ty {
+        .Null => {}
+        .Bool => { col.bools = Vec.with_capacity(cap) }
+        .Int64 | .Date | .Timestamp => { col.ints = Vec.with_capacity(cap) }
+        .Float64 => { col.floats = Vec.with_capacity(cap) }
+        .Varchar => { col.strs = Vec.with_capacity(cap) }
+        .Blob => { col.blobs = Vec.with_capacity(cap) }
+    }
+    col
+}
+
+pub fn ColumnVector.from_bool(move vals: Vec<u8>) -> ColumnVector {
+    let n = vals.len()
+    ColumnVector { ty: .Bool, len: n, bools: move vals }
+}
+
+pub fn ColumnVector.from_i64(move vals: Vec<i64>) -> ColumnVector {
+    let n = vals.len()
+    ColumnVector { ty: .Int64, len: n, ints: move vals }
+}
+
+pub fn ColumnVector.from_f64(move vals: Vec<f64>) -> ColumnVector {
+    let n = vals.len()
+    ColumnVector { ty: .Float64, len: n, floats: move vals }
+}
+
+pub fn ColumnVector.from_str(move vals: Vec<str>) -> ColumnVector {
+    let n = vals.len()
+    ColumnVector { ty: .Varchar, len: n, strs: move vals }
+}
+
+pub fn ColumnVector.from_date(move vals: Vec<i64>) -> ColumnVector {
+    let n = vals.len()
+    ColumnVector { ty: .Date, len: n, ints: move vals }
+}
+
+pub fn ColumnVector.from_timestamp(move vals: Vec<i64>) -> ColumnVector {
+    let n = vals.len()
+    ColumnVector { ty: .Timestamp, len: n, ints: move vals }
+}
+
+pub fn ColumnVector.from_blob(move vals: Vec<Vec<u8>>) -> ColumnVector {
+    let n = vals.len()
+    ColumnVector { ty: .Blob, len: n, blobs: move vals }
+}
+
+pub fn ColumnVector.push_null(mut col: ColumnVector) {
+    let row = col.len
+    match col.ty {
+        .Null => {}
+        .Bool => col.bools.push(0)
+        .Int64 | .Date | .Timestamp => col.ints.push(0)
+        .Float64 => col.floats.push(0.0)
+        .Varchar => col.strs.push("")
+        .Blob => col.blobs.push([])
+    }
+    col.len += 1
+    col.validity.set_null(row, col.len)
+}
+
+pub fn ColumnVector.push_bool(mut col: ColumnVector, b: bool) {
+    col.bools.push(if b { 1 } else { 0 })
+    col.len += 1
+    if !col.validity.all_valid {
+        col.validity.ensure_allocated(col.len)
+        col.validity.set_valid(col.len - 1)
+    }
+}
+
+pub fn ColumnVector.push_i64(mut col: ColumnVector, x: i64) {
+    if col.ty is .Float64 {
+        col.floats.push(x.to_f64())
+    } else {
+        col.ints.push(x)
+    }
+    col.len += 1
+    if !col.validity.all_valid {
+        col.validity.ensure_allocated(col.len)
+        col.validity.set_valid(col.len - 1)
+    }
+}
+
+pub fn ColumnVector.push_f64(mut col: ColumnVector, x: f64) {
+    if col.ty is .Int64 {
+        col.ints.push(x.to_i64())
+    } else {
+        col.floats.push(x)
+    }
+    col.len += 1
+    if !col.validity.all_valid {
+        col.validity.ensure_allocated(col.len)
+        col.validity.set_valid(col.len - 1)
+    }
+}
+
+pub fn ColumnVector.push_str(mut col: ColumnVector, move s: str) {
+    col.strs.push(move s)
+    col.len += 1
+    if !col.validity.all_valid {
+        col.validity.ensure_allocated(col.len)
+        col.validity.set_valid(col.len - 1)
+    }
+}
+
+pub fn ColumnVector.push_blob(mut col: ColumnVector, move b: Vec<u8>) {
+    col.blobs.push(move b)
+    col.len += 1
+    if !col.validity.all_valid {
+        col.validity.ensure_allocated(col.len)
+        col.validity.set_valid(col.len - 1)
+    }
+}
+
+pub fn ColumnVector.push_value(mut col: ColumnVector, val: Value) {
+    if val is .Null {
+        col.push_null()
+        return
+    }
+    let coerced = if val.ty() == col.ty { val.clone() } else { val.cast_to(col.ty) }
+    if coerced is .Null {
+        col.push_null()
+        return
+    }
+    match col.ty {
+        .Null => {}
+        .Bool => if coerced is .Bool(b) { col.bools.push(if b { 1 } else { 0 }) } else { col.bools.push(0) }
+        .Int64 => if coerced is .Int64(x) { col.ints.push(x) } else { col.ints.push(0) }
+        .Float64 => if coerced is .Float64(x) { col.floats.push(x) } else { col.floats.push(0.0) }
+        .Varchar => if move coerced is .Varchar(s) { col.strs.push(move s) } else { col.strs.push("") }
+        .Date => if coerced is .Date(d) { col.ints.push(d) } else { col.ints.push(0) }
+        .Timestamp => if coerced is .Timestamp(t) { col.ints.push(t) } else { col.ints.push(0) }
+        .Blob => if move coerced is .Blob(b) { col.blobs.push(move b) } else { col.blobs.push([]) }
+    }
+    col.len += 1
+    if !col.validity.all_valid {
+        col.validity.ensure_allocated(col.len)
+        col.validity.set_valid(col.len - 1)
+    }
+}
+
+pub fn ColumnVector.get_value(col: ColumnVector, row: u64) -> Value {
+    if row >= col.len || !col.validity.is_valid(row) {
+        return .Null
+    }
+    match col.ty {
+        .Null => .Null
+        .Bool => .Bool(col.bools[row] != 0)
+        .Int64 => .Int64(col.ints[row])
+        .Float64 => .Float64(col.floats[row])
+        .Varchar => .Varchar(col.strs[row].clone())
+        .Date => .Date(col.ints[row])
+        .Timestamp => .Timestamp(col.ints[row])
+        .Blob => .Blob(col.blobs[row].clone())
+    }
+}
+
+/// Column payload inside a `RowBatch` — supports flat scalar vectors plus native
+/// DuckDB `LIST(VARCHAR)` columns (used by `ATTACH` schema catalog queries).
+pub enum Column {
+    Flat(ColumnVector)
+    ListVarchar(Vec<Vec<str>>)
+}
+
+pub fn Column.logical_type(col: Column) -> LogicalType {
+    match col {
+        .Flat(cv) => LogicalType.from_column_type(cv.ty)
+        .ListVarchar(_) => LogicalType.list(LogicalType.primitive(TYPE_ID_VARCHAR))
+    }
+}
+
+pub fn Column.len(col: Column) -> u64 {
+    match col {
+        .Flat(cv) => cv.len
+        .ListVarchar(rows) => rows.len()
+    }
+}
+
+priv fn format_str_list(elems: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..elems.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(elems[i])
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+pub fn Column.get_value(col: Column, row: u64) -> Value {
+    match col {
+        .Flat(cv) => cv.get_value(row)
+        .ListVarchar(rows) => {
+            if row >= rows.len() { return .Null }
+            .Varchar(format_str_list(rows[row].view_of()))
+        }
+    }
+}
+
+pub fn Column.equals(a: Column, b: Column) -> bool {
+    match a {
+        .Flat(ca) => match b {
+            .Flat(cb) => {
+                if ca.ty != cb.ty || ca.len != cb.len { return false }
+                for r in 0..ca.len {
+                    if !ca.get_value(r).equals(cb.get_value(r)) { return false }
+                }
+                true
+            }
+            .ListVarchar(_) => false
+        }
+        .ListVarchar(la) => match b {
+            .ListVarchar(lb) => {
+                if la.len() != lb.len() { return false }
+                for r in 0..la.len() {
+                    if la[r] != lb[r] { return false }
+                }
+                true
+            }
+            .Flat(_) => false
+        }
+    }
+}
+
+/// Self-describing columnar batch corresponding to a DuckDB `DataChunk`.
+pub struct RowBatch {
+    pub types: Vec<LogicalType>
+    pub columns: Vec<Column>
+    pub row_count: u64
+}
+
+pub fn RowBatch.from_vectors(move cols: Vec<ColumnVector>) -> RowBatch {
+    let ncols = cols.len()
+    let rows = if ncols == 0 { 0 } else { cols[0].len }
+    let types: Vec<LogicalType> = Vec.with_capacity(ncols)
+    let wrapped: Vec<Column> = Vec.with_capacity(ncols)
+    for col in move cols {
+        types.push(LogicalType.from_column_type(col.ty))
+        wrapped.push(.Flat(move col))
+    }
+    RowBatch { types: move types, columns: move wrapped, row_count: rows }
+}
+
+pub fn RowBatch.from_columns(move cols: Vec<Column>) -> RowBatch {
+    let ncols = cols.len()
+    let rows = if ncols == 0 { 0 } else { cols[0].len() }
+    let types: Vec<LogicalType> = Vec.with_capacity(ncols)
+    for i in 0..ncols {
+        types.push(cols[i].logical_type())
+    }
+    RowBatch { types: move types, columns: move cols, row_count: rows }
+}
+
+/// Build a `RowBatch` from column specifications and row-major `Value` slices.
+pub fn RowBatch.from_rows(specs: [ColumnSpec], rows: [Vec<Value>]) -> RowBatch {
+    let ncols = specs.len()
+    let nrows = rows.len()
+    let types: Vec<LogicalType> = Vec.with_capacity(ncols)
+    let vecs: Vec<ColumnVector> = Vec.with_capacity(ncols)
+    for ci in 0..ncols {
+        let lt = specs[ci].ty.clone()
+        let ct = lt.to_column_type()
+        types.push(move lt)
+        vecs.push(ColumnVector.with_capacity(ct, nrows))
+    }
+    for r in 0..nrows {
+        for ci in 0..ncols {
+            if ci < rows[r].len() {
+                vecs[ci].push_value(rows[r][ci])
+            } else {
+                vecs[ci].push_null()
+            }
+        }
+    }
+    let columns: Vec<Column> = Vec.with_capacity(ncols)
+    for v in move vecs {
+        columns.push(.Flat(move v))
+    }
+    RowBatch { types: move types, columns: move columns, row_count: nrows }
+}
+
+pub fn RowBatch.column_count(b: RowBatch) -> u64 {
+    b.columns.len()
+}
+
+pub fn RowBatch.is_empty(b: RowBatch) -> bool {
+    b.row_count == 0
+}
+
+pub fn RowBatch.get_value(b: RowBatch, col: u64, row: u64) -> Value {
+    if col >= b.columns.len() { return .Null }
+    b.columns[col].get_value(row)
+}
+
+/// Value-level equality between two `RowBatch`es (compares `row_count`, `types`, and all columns).
+pub fn RowBatch.equals(a: RowBatch, b: RowBatch) -> bool {
+    if a.row_count != b.row_count || a.types != b.types || a.columns.len() != b.columns.len() {
+        return false
+    }
+    for ci in 0..a.columns.len() {
+        if !a.columns[ci].equals(b.columns[ci]) {
+            return false
+        }
+    }
+    true
+}

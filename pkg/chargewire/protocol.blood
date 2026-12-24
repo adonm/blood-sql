@@ -1,0 +1,3278 @@
+namespace chargewire
+
+// ============================================================================
+// Chargewire 1.0 (Spec 2.7.1) Transport-Agnostic Protocol Server
+// Pure Blood, engine-agnostic (`SqlBackend`), zero `unsafe`, zero FFI.
+// Decoupled from sockets: `HttpRequest` -> `HttpResponse`.
+// ============================================================================
+
+pub const MEDIA_JSON: str = "application/json"
+pub const MEDIA_PROBLEM: str = "application/problem+json"
+pub const MEDIA_ARROW: str = "application/vnd.apache.arrow.stream"
+priv const MAX_HEADER_BLOCK_BYTES: u64 = 65_536u64
+
+/// Decoupled HTTP request fed into `Server.handle`.
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// Decoupled HTTP response returned by `Server.handle`.
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub close_conn: bool = false
+}
+
+/// Server configuration for the Chargewire 1.0 protocol handler.
+pub struct Config {
+    pub server_name: str = "chargewire"
+    pub server_version: str = "0.1.0"
+    pub username: str = "chargewire"
+    pub password: str = ""
+    pub no_auth: bool = false
+    pub allow_basic_auth: bool = true
+    pub default_catalog: str = "memory"
+    pub default_schema: str = "main"
+    pub idle_timeout_s: u64 = 900u64
+    pub token_lifetime_s: u64 = 3600u64
+    pub result_retention_s: u64 = 3600u64
+    pub draining: bool = false
+    pub cors_origin: str = ""
+    pub max_json_body_bytes: u64 = 67_108_864u64
+}
+
+// ============================================================================
+// Internal Protocol State Types
+// ============================================================================
+
+priv struct TokenEntry {
+    principal: str
+    expires_at_ns: u64
+}
+
+priv struct EndedSession {
+    principal: str
+    reason: str
+}
+
+priv struct StoredProblem {
+    status: u16
+    code: str
+    detail: str
+    sqlstate: Option<str> = .None
+    reason: Option<str> = .None
+    cancel_reason: Option<str> = .None
+    request_id: str = ""
+}
+
+priv struct ResultPartition {
+    batches: Vec<RowBatch>
+    rows: u64
+    read_started: bool = false
+}
+
+priv struct StatementEntry {
+    statement_id: str
+    state: str // "queued" | "running" | "succeeded" | "failed" | "cancelled"
+    submitted_at: str
+    started_at: Option<str> = .None
+    finished_at: Option<str> = .None
+    result_kind: str // "none" | "rows" | "update"
+    rows_affected: Option<u64> = .None
+    schema: Option<Schema> = .None
+    arrow_schema: Option<arrow.Schema> = .None
+    schema_b64: str = ""
+    partitions: Vec<ResultPartition> = []
+    partition_order: Option<str> = .None // "interleaved" | "any"
+    counts_known: bool = true
+    retained: bool = false
+    expires_at: Option<str> = .None
+    expires_at_ns: u64 = 0u64
+    timeout_deadline_ns: u64 = 0u64
+    timeout_ms: u64 = 0u64
+    error: Option<StoredProblem> = .None
+    cancel_reason: Option<str> = .None
+}
+
+priv struct PreparedEntry {
+    prepared_id: str
+    sql: str
+    param_names: Vec<str>
+    result_kind: Option<ResultKind>
+    result_arrow_schema: Option<arrow.Schema> = .None
+}
+
+priv struct IngestPartData {
+    part: u64
+    rows_received: u64
+    batches: Vec<RowBatch>
+    idempotency_key: Option<str> = .None
+}
+
+priv struct PartitionedIngestEntry {
+    ingest_id: str
+    target: IngestTarget
+    state: str // "open" | "committing" | "committed" | "failed" | "aborted"
+    arrow_schema: Option<arrow.Schema> = .None
+    schema: Option<Schema> = .None
+    parts: Map<u64, IngestPartData> = Map.new()
+    rows_ingested: u64 = 0u64
+    error: Option<StoredProblem> = .None
+}
+
+priv struct IdemRecord {
+    fingerprint: str
+    resource_id: str
+    rows_ingested: u64 = 0u64
+}
+
+priv struct SessionState {
+    session_id: str
+    principal: str
+    catalog: str
+    schema: str
+    autocommit: bool
+    session_tag: Option<str> = .None
+    session_time_zone: str = "UTC"
+    custom_options: Map<str, str> = Map.new()
+    tx_state: TxState = .None
+    last_active_ns: u64
+    statements: Map<str, StatementEntry> = Map.new()
+    prepared: Map<str, PreparedEntry> = Map.new()
+    ingests: Map<str, PartitionedIngestEntry> = Map.new()
+    idem_stmts: Map<str, IdemRecord> = Map.new()
+    idem_ingests: Map<str, IdemRecord> = Map.new()
+    idem_open_ingests: Map<str, IdemRecord> = Map.new()
+}
+
+priv fn session_context(s: SessionState) -> SessionContext {
+    SessionContext {
+        session_id: s.session_id.clone()
+        principal: s.principal.clone()
+        catalog: s.catalog.clone()
+        schema: s.schema.clone()
+        autocommit: s.autocommit
+        tx_state: s.tx_state
+        session_time_zone: s.session_time_zone.clone()
+        custom_options: s.custom_options.clone()
+    }
+}
+
+/// Stateful, engine-agnostic Chargewire 1.0 protocol server.
+/// Delegates SQL execution, prepare/describe, ingest, transactions, and catalog metadata
+/// to the provided `SqlBackend` service.
+pub struct Server {
+    pub config: Config
+    priv tokens: Map<str, TokenEntry> = Map.new()
+    priv sessions: Map<str, SessionState> = Map.new()
+    priv ended_sessions: Map<str, EndedSession> = Map.new()
+}
+
+pub fn Server.new(config: Config) -> Server {
+    Server { config: config.clone() }
+}
+
+pub fn Server.set_draining(mut s: Server, draining: bool) {
+    s.config.draining = draining
+}
+
+/// Transport-layer disconnect hook for partitioned ingest part uploads (`POST .../ingests/{id}/parts/{n}`).
+/// When a client closes its connection mid-body, calling `on_body_aborted(path)` transitions
+/// the open ingest to `"failed"` with `422 execution_error` naming the interrupted part (spec §8.3).
+pub fn Server.on_body_aborted(mut s: Server, path: str) {
+    let segs = split_path_segments(path)
+    if segs.len() != 8u64 || segs[0u64] != "chargewire" || segs[1u64] != "v1"
+        || segs[2u64] != "sessions" || segs[4u64] != "ingests" || segs[6u64] != "parts"
+    {
+        return
+    }
+    let sid = segs[3u64]
+    let iid = segs[5u64]
+    let part_str = segs[7u64]
+    let .Some(sess) = s.sessions.remove(sid) else { return }
+    if sess.ingests.remove(iid) is .Some(ing) {
+        if ing.state == "open" {
+            ing.state = "failed"
+            ing.error = .Some(StoredProblem {
+                status: 422u16
+                code: "execution_error"
+                detail: "part $part_str: client disconnected before upload completed"
+                request_id: ""
+            })
+        }
+        sess.ingests.insert(iid.clone(), move ing)
+    }
+    s.sessions.insert(sid.clone(), move sess)
+}
+
+// ============================================================================
+// Cryptographic ID & Clock Helpers
+// ============================================================================
+
+priv fn random_hex(num_bytes: u64) -> str needs { std.sys.Random } {
+    let raw = match (try std.sys.Random.bytes(num_bytes)) {
+        .Ok(bs) => move bs
+        .Err(_) => {
+            let fb: Vec<u8> = Vec.with_capacity(num_bytes)
+            for i in 0..num_bytes { fb.push((i & 0xFFu64).to_u8()) }
+            move fb
+        }
+    }
+    std.enc.hex_str(raw.view_of())
+}
+
+priv fn new_id(prefix: str) -> str needs { std.sys.Random } {
+    "${prefix}_${random_hex(16u64)}"
+}
+
+priv fn new_bearer_token() -> str needs { std.sys.Random } {
+    random_hex(32u64)
+}
+
+priv fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn future_rfc3339(add_seconds: u64) -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let target = (try std.time.add(wall, std.time.seconds(add_seconds.to_i64()))).ok() ?? wall
+    std.time.format_rfc3339(target)
+}
+
+// ============================================================================
+// HTTP Header, Query, URL Decoding & RFC 9457 Problem Helpers
+// ============================================================================
+
+priv fn get_header(headers: [(str, str)], name: str) -> Option<str> {
+    let want = ascii_lower(name)
+    for h in headers {
+        if ascii_lower(h.0) == want {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn header_block_size(headers: [(str, str)]) -> u64 {
+    let total: u64 = 0u64
+    for h in headers {
+        total += h.0.len() + h.1.len() + 4u64
+    }
+    total
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn url_decode(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if c == '+' {
+            out.push_byte(' ')
+            i += 1u64
+        } else if c == '%' && i + 2u64 < n {
+            if hex_val(b[i + 1u64]) is .Some(hi) && hex_val(b[i + 2u64]) is .Some(lo) {
+                out.push_byte((hi << 4u8) | lo)
+                i += 3u64
+            } else {
+                out.push_byte(c)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn url_decode_path(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if c == '%' && i + 2u64 < n {
+            if hex_val(b[i + 1u64]) is .Some(hi) && hex_val(b[i + 2u64]) is .Some(lo) {
+                out.push_byte((hi << 4u8) | lo)
+                i += 3u64
+            } else {
+                out.push_byte(c)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Parse a URL query string (with or without leading `?`) into decoded key-value pairs.
+pub fn parse_query_params(query: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    let q = if query.starts_with("?") && query.len() > 1 {
+        let qv: view str = query[1..query.len()]
+        qv.to_owned()
+    } else {
+        query.clone()
+    }
+    if q.is_empty() { return m }
+    let pairs = q.split("&")
+    for pair in pairs {
+        if pair.is_empty() { continue }
+        if (try pair.find("=")).ok() is .Some(eq) {
+            let kv: view str = pair[0..eq]
+            let vv: view str = pair[(eq + 1)..pair.len()]
+            m.insert(url_decode(kv.to_owned()), url_decode(vv.to_owned()))
+        } else {
+            m.insert(url_decode(pair), "")
+        }
+    }
+    m
+}
+
+priv fn split_path_segments(path: str) -> Vec<str> {
+    let raw = path.split("/")
+    let out: Vec<str> = []
+    for seg in raw {
+        if !seg.is_empty() {
+            out.push(url_decode_path(seg))
+        }
+    }
+    out
+}
+
+/// Parse HTTP `Prefer` header returning `(respond_async, wait_seconds)`.
+pub fn parse_prefer_header(prefer_opt: Option<str>) -> (bool, Option<u64>) {
+    let .Some(p) = prefer_opt else { return (false, .None) }
+    let is_async = false
+    let wait_s: Option<u64> = .None
+    let parts = p.split(",")
+    for part in parts {
+        let tok = ascii_lower(part.trim())
+        if tok == "respond-async" || tok.starts_with("respond-async;") {
+            is_async = true
+        } else if tok.starts_with("wait=") {
+            let tail_v: view str = tok[5..tok.len()]
+            let tail = tail_v.to_owned()
+            let num_s = match (try tail.find(";")).ok() {
+                .Some(sc) => {
+                    let nv: view str = tail[0..sc]
+                    nv.to_owned().trim()
+                }
+                .None => tail.trim()
+            }
+            if (try std.num.parse_u64(num_s)).ok() is .Some(w) {
+                wait_s = .Some(w)
+            }
+        }
+    }
+    (is_async, wait_s)
+}
+
+priv fn problem_title(code: str) -> str {
+    if code == "bad_request" { return "Bad request" }
+    if code == "unknown_option" { return "Unknown option" }
+    if code == "invalid_option_value" { return "Invalid option value" }
+    if code == "sql_error" { return "SQL error" }
+    if code == "unsupported_grant_type" { return "Unsupported grant type" }
+    if code == "invalid_credentials" { return "Invalid credentials" }
+    if code == "invalid_token" { return "Invalid token" }
+    if code == "session_ended" { return "Session ended" }
+    if code == "permission_denied" { return "Permission denied" }
+    if code == "read_only" { return "Read-only session" }
+    if code == "session_not_found" { return "Session not found" }
+    if code == "statement_not_found" { return "Statement not found" }
+    if code == "prepared_not_found" { return "Prepared statement not found" }
+    if code == "ingest_not_found" { return "Ingest not found" }
+    if code == "partition_not_found" { return "Partition not found" }
+    if code == "not_found" { return "Not found" }
+    if code == "method_not_allowed" { return "Method not allowed" }
+    if code == "result_not_ready" { return "Result not ready" }
+    if code == "result_not_resumable" { return "Result not resumable" }
+    if code == "ingest_incomplete" { return "Ingest incomplete" }
+    if code == "ingest_part_exists" { return "Ingest part already exists" }
+    if code == "statement_cancelled" { return "Statement cancelled" }
+    if code == "statement_timeout" { return "Statement timed out" }
+    if code == "result_expired" { return "Result expired" }
+    if code == "ingest_expired" { return "Ingest expired" }
+    if code == "payload_too_large" { return "Payload too large" }
+    if code == "unsupported_arrow_type" { return "Unsupported Arrow type" }
+    if code == "idempotency_key_reused" { return "Idempotency key reused" }
+    if code == "execution_error" { return "Execution error" }
+    if code == "rate_limited" { return "Rate limited" }
+    if code == "result_quota_exceeded" { return "Result quota exceeded" }
+    if code == "headers_too_large" { return "Request header fields too large" }
+    if code == "not_implemented" { return "Not implemented" }
+    if code == "server_draining" { return "Server draining" }
+    if code == "server_resuming" { return "Server resuming" }
+    "Internal error"
+}
+
+priv fn infer_sqlstate(msg: str, is_sql_err: bool) -> Option<str> {
+    let low = ascii_lower(msg)
+    if low.contains("already exists") { return .Some("42P07") }
+    if low.contains("does not exist") || low.contains("no such table") { return .Some("42P01") }
+    if low.contains("division by zero") || low.contains("divide by zero") { return .Some("22012") }
+    if low.contains("primary key") || low.contains("unique constraint") || low.contains("duplicate key") {
+        return .Some("23000")
+    }
+    if low.contains("not null") { return .Some("23502") }
+    if low.contains("foreign key") { return .Some("23503") }
+    if low.contains("check constraint") { return .Some("23514") }
+    if low.contains("aborted") && low.contains("transaction") { return .Some("25P02") }
+    if low.contains("syntax error") || low.contains("parser error") { return .Some("42601") }
+    if is_sql_err { .Some("42000") } else { .None }
+}
+
+priv fn error_to_problem(e: Error, req_id: str) -> StoredProblem {
+    let msg = e.message()
+    let is_sql = e is .Sql { .. }
+    let ss: Option<str> = match e.sqlstate() {
+        .Some(s) => .Some(move s)
+        .None => if e is .Sql { .. } | .Execution { .. } { infer_sqlstate(msg, is_sql) } else { .None }
+    }
+    StoredProblem {
+        status: e.http_status()
+        code: e.code()
+        detail: move msg
+        sqlstate: move ss
+        request_id: req_id.clone()
+    }
+}
+
+priv fn write_problem_json(mut w: std.json.Writer, p: StoredProblem) {
+    w.object() { mw =>
+        mw.field_str("type", "urn:chargewire:error:${p.code}")
+        mw.field_str("title", problem_title(p.code))
+        mw.field_u64("status", p.status.to_u64())
+        mw.field_str("code", p.code)
+        if !p.detail.is_empty() {
+            mw.field_str("detail", p.detail)
+        }
+        if p.sqlstate is .Some(ss) {
+            mw.field_str("sqlstate", ss)
+        }
+        if !p.request_id.is_empty() {
+            mw.field_str("request_id", p.request_id)
+        }
+        if p.reason is .Some(r) {
+            mw.field_str("reason", r)
+        }
+        if p.cancel_reason is .Some(cr) {
+            mw.field_str("cancel_reason", cr)
+        }
+    }
+}
+
+priv fn finalize_response(
+    cfg: Config,
+    req: HttpRequest,
+    req_id: str,
+    move resp: HttpResponse,
+) -> HttpResponse {
+    let out = move resp
+    out.headers.push(("X-Content-Type-Options", "nosniff"))
+    out.headers.push(("Chargewire-Request-Id", req_id.clone()))
+    if get_header(out.headers.view_of(), "Cache-Control").is_none() {
+        out.headers.push(("Cache-Control", "no-store"))
+    }
+    if out.status == 204u16 || out.status == 304u16 {
+        out.body = []
+    }
+    if !cfg.cors_origin.is_empty() {
+        if get_header(req.headers.view_of(), "Origin") is .Some(origin) && origin == cfg.cors_origin {
+            out.headers.push(("Access-Control-Allow-Origin", origin))
+            out.headers.push(("Access-Control-Allow-Credentials", "true"))
+            out.headers.push(("Vary", "Origin"))
+        }
+    }
+    out
+}
+
+priv fn make_problem_response(
+    p: StoredProblem,
+    extra_headers: Vec<(str, str)>,
+) -> HttpResponse {
+    let w = std.json.Writer.new()
+    write_problem_json(mut w, p)
+    let body = std.bytes.Bytes.into_vec(w.finish_bytes())
+    let headers: Vec<(str, str)> = [("Content-Type", MEDIA_PROBLEM)]
+    if p.status == 401u16 && (p.code == "invalid_token" || p.code == "session_ended") {
+        headers.push(("WWW-Authenticate", "Bearer"))
+    }
+    if p.status == 429u16 || p.status == 503u16 {
+        headers.push(("Retry-After", "5"))
+    }
+    for eh in extra_headers {
+        headers.push((eh.0.clone(), eh.1.clone()))
+    }
+    HttpResponse { status: p.status, headers: move headers, body: move body }
+}
+
+priv fn problem_resp(status: u16, code: str, detail: str, req_id: str) -> HttpResponse {
+    make_problem_response(
+        StoredProblem { status, code: code.clone(), detail: detail.clone(), request_id: req_id.clone() },
+        [],
+    )
+}
+
+priv fn json_response(status: u16, move body_bytes: Vec<u8>, extra_headers: Vec<(str, str)>) -> HttpResponse {
+    let headers: Vec<(str, str)> = [("Content-Type", MEDIA_JSON)]
+    for eh in extra_headers {
+        headers.push((eh.0.clone(), eh.1.clone()))
+    }
+    HttpResponse { status, headers: move headers, body: move body_bytes }
+}
+
+priv fn no_content_response() -> HttpResponse {
+    HttpResponse { status: 204u16, headers: [], body: [] }
+}
+
+// ============================================================================
+// Validation Helpers (Chargewire-Query-Tag, Parameters, Safe SQL Binding)
+// ============================================================================
+
+priv fn validate_query_tag(tag_opt: Option<str>, req_id: str) -> Option<HttpResponse> {
+    let .Some(tag) = tag_opt else { return .None }
+    let bs: [u8] = tag
+    if bs.len() > 4096u64 {
+        return .Some(problem_resp(400u16, "bad_request", "Chargewire-Query-Tag exceeds 4096 bytes", req_id))
+    }
+    for i in 0..bs.len() {
+        if bs[i] >= 0x80u8 {
+            return .Some(problem_resp(400u16, "bad_request", "Chargewire-Query-Tag must be pure ASCII", req_id))
+        }
+    }
+    let cur = std.json.Cursor.new(bs)
+    let kind_res = try cur.kind()
+    let .Ok(kind) = kind_res else {
+        return .Some(problem_resp(400u16, "bad_request", "Chargewire-Query-Tag must be valid JSON object", req_id))
+    }
+    if !(kind is .Object) {
+        return .Some(problem_resp(400u16, "bad_request", "Chargewire-Query-Tag must be a JSON object", req_id))
+    }
+    let chk = cur
+    if (try chk.skip_value()).is_err() || !chk.at_end() {
+        return .Some(problem_resp(400u16, "bad_request", "Chargewire-Query-Tag contains malformed JSON", req_id))
+    }
+    .None
+}
+
+priv fn accept_wants_arrow(accept_opt: Option<str>) -> bool {
+    let .Some(a) = accept_opt else { return false }
+    ascii_lower(a).contains(MEDIA_ARROW)
+}
+
+priv fn parse_json_param_scalar(c: std.json.Cursor) -> str fails { Error } {
+    let kind = try { c.kind()? } catch {
+        _ => fail .BadStream { message: "invalid JSON in parameters" }
+    }
+    match kind {
+        .Null => "NULL"
+        .Bool => {
+            let b = try { c.as_bool()? } catch {
+                _ => fail .BadStream { message: "invalid boolean parameter" }
+            }
+            if b { "TRUE" } else { "FALSE" }
+        }
+        .Str => {
+            let s = try { c.as_str()? } catch {
+                _ => fail .BadStream { message: "invalid string parameter" }
+            }
+            sql_quote_string(s)
+        }
+        .Number => {
+            let raw_b = try { c.raw()? } catch {
+                _ => fail .BadStream { message: "invalid number parameter" }
+            }
+            let raw_s = std.text.from_utf8_lossy(raw_b).trim()
+            let is_float = raw_s.contains(".") || raw_s.contains("e") || raw_s.contains("E")
+            if !is_float {
+                let parsed: Option<i64> = (try std.num.parse_i64(raw_s)).ok()
+                match parsed {
+                    .Some(v) => if v < 0 { "($v)" } else { "$v" }
+                    .None => fail .BadStream {
+                        message: "integer parameter '$raw_s' is outside exact 64-bit signed range"
+                    }
+                }
+            } else {
+                let f = try { std.num.parse_f64(raw_s)? } catch {
+                    _ => fail .BadStream { message: "invalid float parameter '$raw_s'" }
+                }
+                let fs = format_f64_clean(f)
+                if f < 0.0 { "($fs)" } else { fs }
+            }
+        }
+        .Array | .Object => {
+            fail .BadStream { message: "parameter values must be JSON scalars (null, boolean, number, or string)" }
+        }
+    }
+}
+
+priv fn parse_parameters_cursor(pc: std.json.Cursor) -> SqlParams fails { Error } {
+    let kind = try { pc.kind()? } catch {
+        _ => fail .BadStream { message: "malformed parameters field" }
+    }
+    match kind {
+        .Array => {
+            let vals: Vec<str> = []
+            let cur = pc
+            loop {
+                let next_opt = try { cur.next_elem()? } catch {
+                    _ => fail .BadStream { message: "malformed parameters array" }
+                }
+                let .Some(elem) = next_opt else { break }
+                vals.push(parse_json_param_scalar(elem)?)
+            }
+            .Positional(move vals)
+        }
+        .Object => {
+            let vals: Map<str, str> = Map.new()
+            let cur = pc
+            loop {
+                let next_opt = try { cur.next_field()? } catch {
+                    _ => fail .BadStream { message: "malformed parameters object" }
+                }
+                let .Some(fld) = next_opt else { break }
+                let k = try { fld.key_str()? } catch {
+                    _ => fail .BadStream { message: "malformed parameter key" }
+                }
+                let v = parse_json_param_scalar(fld.value)?
+                vals.insert(move k, move v)
+            }
+            .Named(move vals)
+        }
+        _ => fail .BadStream { message: "parameters must be a JSON array or object" }
+    }
+}
+
+priv fn is_sql_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_sql_ident_cont(c: u8) -> bool {
+    is_sql_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Safely bind `?`, `$1`/`$2`, and `$name` parameters into `sql`, skipping single-quoted
+/// literals, double-quoted identifiers, and `--` / `/* */` SQL comments.
+pub fn bind_sql_parameters(sql: str, params: SqlParams) -> str fails { Error } {
+    if params is .None {
+        return sql.clone()
+    }
+    let b: [u8] = sql
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32u64)
+    let i: u64 = 0u64
+    let q_idx: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if c == '\'' {
+            out.push_byte(c)
+            i += 1u64
+            while i < n {
+                out.push_byte(b[i])
+                if b[i] == '\'' {
+                    i += 1u64
+                    if i < n && b[i] == '\'' {
+                        out.push_byte('\'')
+                        i += 1u64
+                    } else {
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        if c == '"' {
+            out.push_byte(c)
+            i += 1u64
+            while i < n {
+                out.push_byte(b[i])
+                if b[i] == '"' {
+                    i += 1u64
+                    if i < n && b[i] == '"' {
+                        out.push_byte('"')
+                        i += 1u64
+                    } else {
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        if c == '-' && i + 1u64 < n && b[i + 1u64] == '-' {
+            while i < n && b[i] != '\n' {
+                out.push_byte(b[i])
+                i += 1u64
+            }
+            continue
+        }
+        if c == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
+            out.push_byte(b[i])
+            out.push_byte(b[i + 1u64])
+            i += 2u64
+            while i + 1u64 < n && !(b[i] == '*' && b[i + 1u64] == '/') {
+                out.push_byte(b[i])
+                i += 1u64
+            }
+            if i + 1u64 < n {
+                out.push_byte(b[i])
+                out.push_byte(b[i + 1u64])
+                i += 2u64
+            }
+            continue
+        }
+        if c == '?' {
+            match params {
+                .Positional(vs) => {
+                    if q_idx >= vs.len() {
+                        fail .BadStream { message: "missing positional parameter #${q_idx + 1}" }
+                    }
+                    out.push_str(vs[q_idx])
+                    q_idx += 1u64
+                    i += 1u64
+                    continue
+                }
+                _ => {
+                    out.push_byte(c)
+                    i += 1u64
+                    continue
+                }
+            }
+        }
+        if c == '$' && i + 1u64 < n {
+            if is_digit(b[i + 1u64]) {
+                let start = i + 1u64
+                let j = start
+                while j < n && is_digit(b[j]) { j += 1u64 }
+                let num_v: view str = sql[start..j]
+                let idx_1 = (try std.num.parse_u64(num_v.to_owned())).ok() ?? 0u64
+                match params {
+                    .Positional(vs) => {
+                        if idx_1 == 0u64 || idx_1 > vs.len() {
+                            fail .BadStream { message: "missing positional parameter $$${idx_1}" }
+                        }
+                        out.push_str(vs[idx_1 - 1u64])
+                        i = j
+                        continue
+                    }
+                    .Named(mp) => {
+                        let key = num_v.to_owned()
+                        if mp.get_view(key) is .Some(v) {
+                            out.push_str(v.to_owned())
+                            i = j
+                            continue
+                        }
+                        out.push_byte(c)
+                        i += 1u64
+                        continue
+                    }
+                    .None => {
+                        out.push_byte(c)
+                        i += 1u64
+                        continue
+                    }
+                }
+            } else if is_sql_ident_start(b[i + 1u64]) {
+                let start = i + 1u64
+                let j = start
+                while j < n && is_sql_ident_cont(b[j]) { j += 1u64 }
+                let nm_v: view str = sql[start..j]
+                let nm = nm_v.to_owned()
+                match params {
+                    .Named(mp) => {
+                        if mp.get_view(nm) is .Some(v) {
+                            out.push_str(v.to_owned())
+                            i = j
+                            continue
+                        }
+                        let low = ascii_lower(nm)
+                        let ks = mp.keys_view()
+                        let matched_val: Option<str> = .None
+                        for ki in 0..ks.len() {
+                            if ascii_lower(ks[ki]) == low {
+                                if mp.get_view(ks[ki]) is .Some(vv) {
+                                    matched_val = .Some(vv.to_owned())
+                                    break
+                                }
+                            }
+                        }
+                        if matched_val is .Some(mv) {
+                            out.push_str(mv)
+                            i = j
+                            continue
+                        }
+                        fail .BadStream { message: "missing named parameter '$$${nm}'" }
+                    }
+                    _ => {
+                        out.push_byte(c)
+                        i += 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    out.to_str() ?? sql.clone()
+}
+
+// ============================================================================
+// JSON Document Serializers (Session, Statement, Partitioned Ingest)
+// ============================================================================
+
+priv fn write_session_options_json(mut w: std.json.Writer, s: SessionState) {
+    w.object() { mw =>
+        mw.field_str("catalog", s.catalog)
+        mw.field_str("schema", s.schema)
+        mw.field_bool("autocommit", s.autocommit)
+        if s.session_tag is .Some(tag_json) {
+            try {
+                mw.field_raw("session_tag", tag_json)?
+            } catch {
+                std.json.Bad { .. } => mw.field_null("session_tag")
+            }
+        }
+        let cks = s.custom_options.keys_view()
+        for i in 0..cks.len() {
+            let ck = cks[i]
+            if s.custom_options.get_view(ck) is .Some(cv) {
+                try {
+                    mw.field_raw(ck, cv.to_owned())?
+                } catch {
+                    std.json.Bad { .. } => mw.field_null(ck)
+                }
+            }
+        }
+    }
+}
+
+priv fn encode_session_doc(s: SessionState, cfg: Config) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.object() { mw =>
+        mw.field_str("session_id", s.session_id)
+        mw.key("options")
+        write_session_options_json(mut mw, s)
+        mw.field_str("transaction", s.tx_state.label())
+        mw.field_u64("idle_timeout_s", cfg.idle_timeout_s)
+        mw.field_u64("idle_in_transaction_timeout_s", 0u64)
+    }
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+priv fn encode_statement_doc(st: StatementEntry) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.object() { mw =>
+        mw.field_str("statement_id", st.statement_id)
+        mw.field_str("state", st.state)
+        mw.field_str("submitted_at", st.submitted_at)
+        if st.started_at is .Some(sa) {
+            mw.field_str("started_at", sa)
+        }
+        if st.finished_at is .Some(fa) {
+            mw.field_str("finished_at", fa)
+        }
+        if st.state == "failed" || st.state == "cancelled" || st.result_kind == "none" {
+            mw.field_null("result")
+        } else if st.result_kind == "rows" {
+            mw.field_object("result") { rw =>
+                rw.field_str("kind", "rows")
+                rw.field_str("schema", st.schema_b64)
+                rw.field_array("partitions") { pw =>
+                    for pi in 0..st.partitions.len() {
+                        let part = st.partitions[pi]
+                        pw.object() { po =>
+                            po.field_u64("index", pi)
+                            po.field_null("location")
+                            if st.counts_known {
+                                po.field_u64("batches", part.batches.len())
+                                po.field_u64("rows", part.rows)
+                            } else {
+                                po.field_null("batches")
+                                po.field_null("rows")
+                            }
+                        }
+                    }
+                }
+                if st.partitions.len() > 1 {
+                    if st.partition_order is .Some(po) {
+                        rw.field_str("partition_order", po)
+                    }
+                }
+                rw.field_bool("retained", st.retained)
+                if st.retained {
+                    if st.expires_at is .Some(ea) {
+                        rw.field_str("expires_at", ea)
+                    }
+                }
+            }
+        } else {
+            mw.field_object("result") { rw =>
+                rw.field_str("kind", "update")
+                if st.rows_affected is .Some(ra) {
+                    rw.field_u64("rows_affected", ra)
+                }
+            }
+        }
+        if st.error is .Some(err) {
+            mw.key("error")
+            write_problem_json(mut mw, err)
+        }
+        if st.cancel_reason is .Some(cr) {
+            mw.field_str("cancel_reason", cr)
+        }
+    }
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+priv fn encode_ingest_doc(ing: PartitionedIngestEntry) -> Vec<u8> {
+    let part_keys: Vec<u64> = []
+    let ks = ing.parts.keys_view()
+    for i in 0..ks.len() { part_keys.push(ks[i]) }
+    part_keys.sort()
+
+    let w = std.json.Writer.new()
+    w.object() { mw =>
+        mw.field_str("ingest_id", ing.ingest_id)
+        mw.field_str("state", ing.state)
+        mw.field_array("parts") { aw =>
+            for pk in part_keys {
+                if ing.parts.get_view(pk) is .Some(pd) {
+                    aw.object() { po =>
+                        po.field_u64("part", pd.part)
+                        po.field_u64("rows_received", pd.rows_received)
+                    }
+                }
+            }
+        }
+        if ing.state == "committed" {
+            mw.field_u64("rows_ingested", ing.rows_ingested)
+        }
+        if ing.state == "failed" {
+            if ing.error is .Some(err) {
+                mw.key("error")
+                write_problem_json(mut mw, err)
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+// ============================================================================
+// Result Partitioning Helper (Spec §6.10)
+// ============================================================================
+
+priv fn partition_batches(
+    all_batches: [RowBatch],
+    req_partitions: u64,
+    req_order: str,
+) -> (Vec<ResultPartition>, Option<str>) {
+    let non_empty: Vec<RowBatch> = []
+    for i in 0..all_batches.len() {
+        if all_batches[i].row_count > 0 {
+            non_empty.push(all_batches[i].clone())
+        }
+    }
+    if req_partitions <= 1u64 || non_empty.len() < 2u64 {
+        let total_rows: u64 = 0u64
+        for i in 0..non_empty.len() { total_rows += non_empty[i].row_count }
+        return ([ResultPartition { batches: move non_empty, rows: total_rows, read_started: false }], .None)
+    }
+    let k = std.num.min(req_partitions, non_empty.len())
+    let parts: Vec<ResultPartition> = Vec.with_capacity(k)
+    for _ in 0..k {
+        parts.push(ResultPartition { batches: [], rows: 0u64, read_started: false })
+    }
+    for j in 0..non_empty.len() {
+        let p = j % k
+        let rc = non_empty[j].row_count
+        parts[p].batches.push(non_empty[j].clone())
+        parts[p].rows += rc
+    }
+    let chosen_order = if req_order == "any" { "any" } else { "interleaved" }
+    (move parts, .Some(chosen_order))
+}
+
+priv fn schemas_compatible(a: arrow.Schema, b: arrow.Schema) -> bool {
+    if a.num_fields() != b.num_fields() { return false }
+    for i in 0..a.num_fields() {
+        if a.fields[i].name != b.fields[i].name
+            || a.fields[i].data_type != b.fields[i].data_type
+            || field_interval_kind(a.fields[i]) != field_interval_kind(b.fields[i])
+            || field_map_keys_sorted(a.fields[i]) != field_map_keys_sorted(b.fields[i])
+        {
+            return false
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Authentication (Bearer + Basic) & Session Lifecycle
+// ============================================================================
+
+priv fn evict_idle_sessions(mut s: Server, now_ns: u64) needs { SqlBackend } {
+    if s.config.idle_timeout_s == 0u64 { return }
+    let timeout_ns = s.config.idle_timeout_s * 1_000_000_000u64
+    let to_evict: Vec<str> = []
+    let sks = s.sessions.keys_view()
+    for i in 0..sks.len() {
+        let sid = sks[i]
+        if s.sessions.get_view(sid) is .Some(sess) {
+            if now_ns >= sess.last_active_ns && (now_ns - sess.last_active_ns) >= timeout_ns {
+                to_evict.push(sid.clone())
+            }
+        }
+    }
+    for sid in to_evict {
+        if s.sessions.remove(sid) is .Some(sess) {
+            SqlBackend.close_session(sess.session_id)
+            if !(sess.tx_state is .None) {
+                s.ended_sessions.insert(
+                    sess.session_id,
+                    EndedSession { principal: sess.principal, reason: "idle_in_transaction" },
+                )
+            }
+        }
+    }
+}
+
+priv fn try_basic_auth(cfg: Config, header_val: str, req_id: str) -> Result<str, HttpResponse> {
+    let b64_v: view str = header_val[6..header_val.len()]
+    let b64 = b64_v.to_owned().trim()
+    let raw_bytes = match (try std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)) {
+        .Ok(bs) => move bs
+        .Err(_) => {
+            return .Err(problem_resp(401u16, "invalid_credentials", "Invalid user name or password", req_id))
+        }
+    }
+    let decoded = match (try std.text.from_utf8(raw_bytes)) {
+        .Ok(s) => move s
+        .Err(_) => {
+            return .Err(problem_resp(401u16, "invalid_credentials", "Invalid user name or password", req_id))
+        }
+    }
+    let .Some(colon) = (try decoded.find(":")).ok() else {
+        return .Err(problem_resp(401u16, "invalid_credentials", "Invalid user name or password", req_id))
+    }
+    let uv: view str = decoded[0..colon]
+    let pv: view str = decoded[(colon + 1)..decoded.len()]
+    let user = uv.to_owned()
+    let pass = pv.to_owned()
+    if !cfg.no_auth && (user != cfg.username || pass != cfg.password) {
+        return .Err(problem_resp(401u16, "invalid_credentials", "Invalid user name or password", req_id))
+    }
+    .Ok(move user)
+}
+
+priv fn authenticate_request(
+    s: Server,
+    req: HttpRequest,
+    now_ns: u64,
+    req_id: str,
+) -> Result<str, HttpResponse> {
+    let auth_opt = get_header(req.headers.view_of(), "Authorization")
+    if s.config.no_auth {
+        if auth_opt is .Some(ah) {
+            let trimmed = ah.trim()
+            if trimmed.starts_with("Bearer ") && trimmed.len() > 7 {
+                let tok_v: view str = trimmed[7..trimmed.len()]
+                let tok = tok_v.to_owned().trim()
+                if s.tokens.get_view(tok) is .Some(te) {
+                    if now_ns < te.expires_at_ns {
+                        return .Ok(te.principal.clone())
+                    }
+                }
+            } else if s.config.allow_basic_auth && trimmed.starts_with("Basic ") && trimmed.len() > 6 {
+                if try_basic_auth(s.config, trimmed, req_id) is .Ok(u) {
+                    return .Ok(move u)
+                }
+            }
+        }
+        return .Ok(s.config.username.clone())
+    }
+
+    let .Some(ah) = auth_opt else {
+        return .Err(make_problem_response(
+            StoredProblem {
+                status: 401u16
+                code: "invalid_token"
+                detail: "Missing Authorization header"
+                request_id: req_id.clone()
+            },
+            [],
+        ))
+    }
+    let trimmed = ah.trim()
+    if s.config.allow_basic_auth && trimmed.starts_with("Basic ") && trimmed.len() > 6 {
+        return try_basic_auth(s.config, trimmed, req_id)
+    }
+    if !trimmed.starts_with("Bearer ") || trimmed.len() <= 7 {
+        return .Err(make_problem_response(
+            StoredProblem {
+                status: 401u16
+                code: "invalid_token"
+                detail: "Authorization header must be a Bearer token"
+                request_id: req_id.clone()
+            },
+            [],
+        ))
+    }
+    let tok_v: view str = trimmed[7..trimmed.len()]
+    let tok = tok_v.to_owned().trim()
+    if tok.is_empty() {
+        return .Err(make_problem_response(
+            StoredProblem {
+                status: 401u16
+                code: "invalid_token"
+                detail: "Empty Bearer token"
+                request_id: req_id.clone()
+            },
+            [],
+        ))
+    }
+    let .Some(te) = s.tokens.get_view(tok) else {
+        // Spec §4.2: unknown / forged / altered token MUST NOT carry `reason`.
+        return .Err(make_problem_response(
+            StoredProblem {
+                status: 401u16
+                code: "invalid_token"
+                detail: "Invalid access token"
+                request_id: req_id.clone()
+            },
+            [],
+        ))
+    }
+    if now_ns >= te.expires_at_ns {
+        return .Err(make_problem_response(
+            StoredProblem {
+                status: 401u16
+                code: "invalid_token"
+                detail: "Access token has expired"
+                reason: .Some("token_expired")
+                request_id: req_id.clone()
+            },
+            [],
+        ))
+    }
+    .Ok(te.principal.clone())
+}
+
+priv fn checkout_session(
+    mut s: Server,
+    sid: str,
+    principal: str,
+    now_ns: u64,
+    req_id: str,
+) -> Result<SessionState, HttpResponse> needs { SqlBackend } {
+    evict_idle_sessions(mut s, now_ns)
+    if s.ended_sessions.get_view(sid) is .Some(es) {
+        if es.principal == principal {
+            return .Err(make_problem_response(
+                StoredProblem {
+                    status: 401u16
+                    code: "session_ended"
+                    detail: "Session ended (${es.reason})"
+                    reason: .Some(es.reason.clone())
+                    request_id: req_id.clone()
+                },
+                [],
+            ))
+        }
+    }
+    let .Some(sess) = s.sessions.remove(sid) else {
+        return .Err(problem_resp(404u16, "session_not_found", "Session '$sid' not found", req_id))
+    }
+    if sess.principal != principal {
+        s.sessions.insert(sid.clone(), move sess)
+        return .Err(problem_resp(404u16, "session_not_found", "Session '$sid' not found", req_id))
+    }
+    sess.last_active_ns = now_ns
+    .Ok(move sess)
+}
+
+// ============================================================================
+// Route Handlers
+// ============================================================================
+
+priv fn handle_discovery(cfg: Config) -> HttpResponse {
+    let w = std.json.Writer.new()
+    w.object() { mw =>
+        mw.field_str("protocol", "chargewire")
+        mw.field_array("protocol_versions") { aw => aw.str("1") }
+        mw.field_object("server") { sw =>
+            sw.field_str("name", cfg.server_name)
+            sw.field_str("version", cfg.server_version)
+        }
+        mw.field_array("capabilities") { cw =>
+            cw.str("prepared_statements")
+            cw.str("transactions")
+            cw.str("ingest")
+            cw.str("partitioned_ingest")
+            cw.str("long_poll")
+            cw.str("ipc_compression_lz4_frame")
+            cw.str("ipc_compression_zstd")
+            cw.str("result_partitions")
+        }
+        mw.field_object("auth") { aw =>
+            aw.field_array("grant_types") { gw => gw.str("password") }
+        }
+    }
+    json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [])
+}
+
+priv fn handle_health(cfg: Config) -> HttpResponse {
+    let w = std.json.Writer.new()
+    if cfg.draining {
+        w.object() { mw =>
+            mw.field_str("status", "not_serving")
+            mw.field_str("reason", "draining")
+        }
+        json_response(503u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [])
+    } else {
+        w.object() { mw =>
+            mw.field_str("status", "serving")
+        }
+        json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [])
+    }
+}
+
+priv fn handle_auth_token(
+    mut s: Server,
+    req: HttpRequest,
+    now_ns: u64,
+    req_id: str,
+) -> HttpResponse needs { std.sys.Random } {
+    if req.body.is_empty() {
+        return problem_resp(400u16, "bad_request", "Request body is required", req_id)
+    }
+    let cur = std.json.Cursor.new(req.body.view_of())
+    let kind_res = try cur.kind()
+    if !(kind_res is .Ok(.Object)) {
+        return problem_resp(400u16, "bad_request", "Request body must be a JSON object", req_id)
+    }
+    let gt_opt = (try cur.opt_str("grant_type")).ok() ?? .None
+    let .Some(grant_type) = gt_opt else {
+        return problem_resp(400u16, "bad_request", "Missing required string field 'grant_type'", req_id)
+    }
+    if grant_type == "client_certificate" || grant_type == "token_exchange" {
+        return problem_resp(
+            400u16,
+            "unsupported_grant_type",
+            "Grant type '$grant_type' is not supported by this server",
+            req_id,
+        )
+    }
+    if grant_type != "password" {
+        return problem_resp(400u16, "bad_request", "Unknown grant_type '$grant_type'", req_id)
+    }
+    let u_opt = (try cur.opt_str("username")).ok() ?? .None
+    let p_opt = (try cur.opt_str("password")).ok() ?? .None
+    let .Some(username) = u_opt else {
+        return problem_resp(400u16, "bad_request", "Missing required string field 'username'", req_id)
+    }
+    let .Some(password) = p_opt else {
+        return problem_resp(400u16, "bad_request", "Missing required string field 'password'", req_id)
+    }
+    if !s.config.no_auth && (username != s.config.username || password != s.config.password) {
+        return problem_resp(401u16, "invalid_credentials", "Invalid user name or password", req_id)
+    }
+    let tok = new_bearer_token()
+    let lifetime = s.config.token_lifetime_s
+    let exp_ns = now_ns + lifetime * 1_000_000_000u64
+    s.tokens.insert(tok.clone(), TokenEntry { principal: username, expires_at_ns: exp_ns })
+    let w = std.json.Writer.new()
+    w.object() { mw =>
+        mw.field_str("access_token", tok)
+        mw.field_str("token_type", "Bearer")
+        mw.field_u64("expires_in", lifetime)
+    }
+    json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [])
+}
+
+priv fn handle_create_session(
+    mut s: Server,
+    req: HttpRequest,
+    principal: str,
+    now_ns: u64,
+    req_id: str,
+) -> HttpResponse needs { SqlBackend, std.sys.Random } {
+    if s.config.draining {
+        return problem_resp(503u16, "server_draining", "Server is draining and not accepting new sessions", req_id)
+    }
+    let sid = new_id("s")
+    let cat = s.config.default_catalog.clone()
+    let sch = s.config.default_schema.clone()
+    let pending_schema: Option<str> = .None
+    let autocommit = true
+    let session_tag: Option<str> = .None
+    let pending_custom: Vec<(str, str)> = []
+
+    if !req.body.is_empty() {
+        let cur = std.json.Cursor.new(req.body.view_of())
+        let kind_res = try cur.kind()
+        if !(kind_res is .Ok(.Object)) {
+            return problem_resp(400u16, "bad_request", "Request body must be a JSON object", req_id)
+        }
+        let opts_field: Option<std.json.Cursor> = match (try cur.opt_field("options")) {
+            .Ok(v) => v
+            .Err(_) => .None
+        }
+        if opts_field is .Some(oc) {
+            let okind = try oc.kind()
+            if !(okind is .Ok(.Object)) {
+                return problem_resp(400u16, "bad_request", "'options' must be a JSON object", req_id)
+            }
+            let iter = oc
+            loop {
+                let nxt = match (try iter.next_field()) {
+                    .Ok(v) => v
+                    .Err(_) => return problem_resp(400u16, "bad_request", "Malformed options object", req_id)
+                }
+                let .Some(fld) = nxt else { break }
+                let key = (try fld.key_str()).ok() ?? ""
+                if key == "catalog" {
+                    let v = (try fld.value.as_str()).ok()
+                    let .Some(cs) = v else {
+                        return problem_resp(400u16, "invalid_option_value", "Option 'catalog' must be a string", req_id)
+                    }
+                    if !SqlBackend.validate_catalog(sid, cs) {
+                        return problem_resp(
+                            400u16,
+                            "invalid_option_value",
+                            "Option 'catalog': catalog '$cs' does not exist",
+                            req_id,
+                        )
+                    }
+                    cat = move cs
+                } else if key == "schema" {
+                    let v = (try fld.value.as_str()).ok()
+                    let .Some(ss) = v else {
+                        return problem_resp(400u16, "invalid_option_value", "Option 'schema' must be a string", req_id)
+                    }
+                    pending_schema = .Some(move ss)
+                } else if key == "autocommit" {
+                    let v = (try fld.value.as_bool()).ok()
+                    let .Some(ab) = v else {
+                        return problem_resp(400u16, "invalid_option_value", "Option 'autocommit' must be a boolean", req_id)
+                    }
+                    autocommit = ab
+                } else if key == "session_tag" {
+                    let vk = try fld.value.kind()
+                    if !(vk is .Ok(.Object)) {
+                        return problem_resp(400u16, "invalid_option_value", "Option 'session_tag' must be a JSON object", req_id)
+                    }
+                    let raw_s = match (try fld.value.raw()) {
+                        .Ok(rb) => std.text.from_utf8_lossy(rb)
+                        .Err(_) => "{}"
+                    }
+                    session_tag = .Some(move raw_s)
+                } else {
+                    let raw_v = match (try fld.value.raw()) {
+                        .Ok(rb) => std.text.from_utf8_lossy(rb)
+                        .Err(_) => "null"
+                    }
+                    pending_custom.push((move key, move raw_v))
+                }
+            }
+            if pending_schema is .Some(ss) {
+                if !SqlBackend.validate_schema(sid, cat, ss) {
+                    return problem_resp(
+                        400u16,
+                        "invalid_option_value",
+                        "Option 'schema': schema \"${cat}.${ss}\" does not exist",
+                        req_id,
+                    )
+                }
+                sch = move ss
+            }
+        }
+    }
+
+    let tx_state: TxState = if autocommit { .None } else { .Open }
+    let sess = SessionState {
+        session_id: sid.clone()
+        principal: principal.clone()
+        catalog: move cat
+        schema: move sch
+        autocommit
+        session_tag: move session_tag
+        tx_state
+        last_active_ns: now_ns
+    }
+    for kv in pending_custom {
+        if (try SqlBackend.apply_custom_option(session_context(sess), kv.0, kv.1)) is .Err(e) {
+            return make_problem_response(error_to_problem(e, req_id), [])
+        }
+        sess.custom_options.insert(kv.0.clone(), kv.1.clone())
+    }
+    if (try SqlBackend.open_session(session_context(sess))) is .Err(e) {
+        return make_problem_response(error_to_problem(e, req_id), [])
+    }
+
+    let body = encode_session_doc(sess, s.config)
+    s.sessions.insert(sid.clone(), move sess)
+    json_response(201u16, move body, [("Location", "/chargewire/v1/sessions/$sid")])
+}
+
+priv fn handle_patch_session(
+    mut sess: SessionState,
+    req: HttpRequest,
+    req_id: str,
+) -> HttpResponse needs { SqlBackend } {
+    if req.body.is_empty() {
+        return problem_resp(400u16, "bad_request", "Request body is required", req_id)
+    }
+    let cur = std.json.Cursor.new(req.body.view_of())
+    if !((try cur.kind()) is .Ok(.Object)) {
+        return problem_resp(400u16, "bad_request", "Request body must be a JSON object", req_id)
+    }
+    let errors: Vec<(str, str, str)> = []
+    let opts_field: Option<std.json.Cursor> = match (try cur.opt_field("options")) {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+    if opts_field is .Some(oc) {
+        if !((try oc.kind()) is .Ok(.Object)) {
+            return problem_resp(400u16, "bad_request", "'options' must be a JSON object", req_id)
+        }
+        let pending_patch_schema: Option<str> = .None
+        let catalog_changed = false
+        let iter = oc
+        loop {
+            let nxt = match (try iter.next_field()) {
+                .Ok(v) => v
+                .Err(_) => return problem_resp(400u16, "bad_request", "Malformed options object", req_id)
+            }
+            let .Some(fld) = nxt else { break }
+            let key = (try fld.key_str()).ok() ?? ""
+            if key == "catalog" {
+                let v = (try fld.value.as_str()).ok()
+                if v is .Some(cs) {
+                    if SqlBackend.validate_catalog(sess.session_id, cs) {
+                        if ascii_lower(sess.catalog) != ascii_lower(cs) {
+                            catalog_changed = true
+                        }
+                        sess.catalog = move cs
+                    } else {
+                        errors.push((move key, "invalid_option_value", "catalog '$cs' does not exist"))
+                    }
+                } else {
+                    errors.push((move key, "invalid_option_value", "option 'catalog' must be a string"))
+                }
+            } else if key == "schema" {
+                let v = (try fld.value.as_str()).ok()
+                if v is .Some(ss) {
+                    pending_patch_schema = .Some(move ss)
+                } else {
+                    errors.push((move key, "invalid_option_value", "option 'schema' must be a string"))
+                }
+            } else if key == "autocommit" {
+                let v = (try fld.value.as_bool()).ok()
+                if v is .Some(ab) {
+                    if !ab && sess.autocommit {
+                        sess.autocommit = false
+                        if sess.tx_state is .None {
+                            if (try SqlBackend.begin_tx(session_context(sess))) is .Ok(_) {
+                                sess.tx_state = .Open
+                            } else {
+                                sess.autocommit = true
+                                errors.push((move key, "execution_error", "failed to begin transaction"))
+                            }
+                        }
+                    } else if ab && !sess.autocommit {
+                        let finish_err: Option<Error> = if sess.tx_state is .Open {
+                            match (try SqlBackend.commit_tx(session_context(sess))) {
+                                .Ok(_) => .None
+                                .Err(e) => .Some(move e)
+                            }
+                        } else if sess.tx_state is .Aborted {
+                            match (try SqlBackend.rollback_tx(session_context(sess))) {
+                                .Ok(_) => .None
+                                .Err(e) => .Some(move e)
+                            }
+                        } else {
+                            .None
+                        }
+                        if finish_err is .Some(fe) {
+                            errors.push((move key, fe.code(), fe.message()))
+                        } else {
+                            sess.tx_state = .None
+                            sess.autocommit = true
+                        }
+                    }
+                } else {
+                    errors.push((move key, "invalid_option_value", "option 'autocommit' must be a boolean"))
+                }
+            } else if key == "session_tag" {
+                if (try fld.value.kind()) is .Ok(.Object) {
+                    let raw_s = match (try fld.value.raw()) {
+                        .Ok(rb) => std.text.from_utf8_lossy(rb)
+                        .Err(_) => "{}"
+                    }
+                    sess.session_tag = .Some(move raw_s)
+                } else {
+                    errors.push((move key, "invalid_option_value", "option 'session_tag' must be a JSON object"))
+                }
+            } else {
+                let raw_v = match (try fld.value.raw()) {
+                    .Ok(rb) => std.text.from_utf8_lossy(rb)
+                    .Err(_) => "null"
+                }
+                match (try SqlBackend.apply_custom_option(session_context(sess), key, raw_v)) {
+                    .Ok(_) => sess.custom_options.insert(move key, move raw_v)
+                    .Err(e) => errors.push((key.clone(), e.code(), e.message()))
+                }
+            }
+        }
+        if catalog_changed && pending_patch_schema.is_none() {
+            sess.schema = "main"
+        }
+        if pending_patch_schema is .Some(ss) {
+            if SqlBackend.validate_schema(sess.session_id, sess.catalog, ss) {
+                sess.schema = move ss
+            } else {
+                errors.push(("schema", "invalid_option_value", "schema \"${sess.catalog}.${ss}\" does not exist"))
+            }
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.object() { mw =>
+        mw.key("options")
+        write_session_options_json(mut mw, sess)
+        mw.field_object("errors") { ew =>
+            for e in errors {
+                ew.field_object(e.0) { eo =>
+                    eo.field_str("code", e.1)
+                    eo.field_str("detail", e.2)
+                }
+            }
+        }
+    }
+    json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [])
+}
+
+priv fn sync_exec_session_updates(mut sess: SessionState, er: ExecResult) {
+    if er.updated_catalog is .Some(c) { sess.catalog = c.clone() }
+    if er.updated_schema is .Some(sc) { sess.schema = sc.clone() }
+    if er.updated_tx_state is .Some(tx) { sess.tx_state = tx }
+}
+
+priv fn run_and_respond_statement(
+    cfg: Config,
+    mut sess: SessionState,
+    req: HttpRequest,
+    sql_to_run: str,
+    idem_fingerprint: str,
+    now_ns: u64,
+    req_id: str,
+) -> HttpResponse needs { SqlBackend, std.sys.Clock, std.sys.Random } {
+    if validate_query_tag(get_header(req.headers.view_of(), "Chargewire-Query-Tag"), req_id) is .Some(err) {
+        return err
+    }
+    let req_partitions: u64 = 1u64
+    if get_header(req.headers.view_of(), "Chargewire-Result-Partitions") is .Some(rp) {
+        let parsed_p = (try std.num.parse_u64(rp.trim())).ok()
+        let .Some(pv) = parsed_p else {
+            return problem_resp(400u16, "bad_request", "Chargewire-Result-Partitions must be an integer 1..256", req_id)
+        }
+        if pv < 1u64 || pv > 256u64 {
+            return problem_resp(400u16, "bad_request", "Chargewire-Result-Partitions must be between 1 and 256", req_id)
+        }
+        req_partitions = pv
+    }
+    let req_order = "preserve"
+    if get_header(req.headers.view_of(), "Chargewire-Result-Order") is .Some(ro) {
+        let ro_l = ascii_lower(ro.trim())
+        if ro_l != "preserve" && ro_l != "any" {
+            return problem_resp(400u16, "bad_request", "Chargewire-Result-Order must be 'preserve' or 'any'", req_id)
+        }
+        req_order = move ro_l
+    }
+    let retain_opt: Option<bool> = .None
+    if get_header(req.headers.view_of(), "Chargewire-Retain-Result") is .Some(rr) {
+        let rr_l = ascii_lower(rr.trim())
+        if rr_l == "true" { retain_opt = .Some(true) }
+        else if rr_l == "false" { retain_opt = .Some(false) }
+        else {
+            return problem_resp(400u16, "bad_request", "Chargewire-Retain-Result must be 'true' or 'false'", req_id)
+        }
+    }
+    let timeout_ms_opt: Option<u64> = .None
+    if get_header(req.headers.view_of(), "Chargewire-Statement-Timeout") is .Some(st) {
+        let parsed_to: Option<u64> = (try std.num.parse_u64(st.trim())).ok()
+        let .Some(ms) = parsed_to else {
+            return problem_resp(400u16, "bad_request", "Chargewire-Statement-Timeout must be a non-negative integer", req_id)
+        }
+        timeout_ms_opt = .Some(ms)
+    }
+    let idem_key_opt = get_header(req.headers.view_of(), "Idempotency-Key")
+    if idem_key_opt is .Some(ik) {
+        if ik.len() > 255u64 {
+            return problem_resp(400u16, "bad_request", "Idempotency-Key exceeds 255 characters", req_id)
+        }
+        if sess.idem_stmts.get_view(ik) is .Some(rec) {
+            if rec.fingerprint != idem_fingerprint {
+                return problem_resp(
+                    422u16,
+                    "idempotency_key_reused",
+                    "Idempotency-Key '$ik' was already used with a different request",
+                    req_id,
+                )
+            }
+            if sess.statements.get_view(rec.resource_id) is .Some(existing_st) {
+                let doc = encode_statement_doc(existing_st.to_owned())
+                return json_response(200u16, move doc, [("Chargewire-Statement-Id", existing_st.statement_id.clone())])
+            }
+        }
+    }
+
+    let (is_async, _wait_s) = parse_prefer_header(get_header(req.headers.view_of(), "Prefer"))
+    let wants_arrow = accept_wants_arrow(get_header(req.headers.view_of(), "Accept"))
+    let is_streamed = wants_arrow && !is_async
+    let retained = match retain_opt {
+        .Some(v) => v
+        .None => !is_streamed
+    }
+    let (codec_name, _) = parse_ipc_compression_header(
+        get_header(req.headers.view_of(), "Chargewire-IPC-Compression") ?? "",
+    )
+
+    let qid = new_id("q")
+    let submitted_at = now_rfc3339()
+    let started_at = submitted_at.clone()
+
+    let exec_res = try SqlBackend.execute(session_context(sess), sql_to_run, is_async, timeout_ms_opt)
+    let finished_at = now_rfc3339()
+    let finished_ns = std.sys.Clock.now()
+
+    match move exec_res {
+        .Err(be_err) => {
+            if sess.tx_state is .Open {
+                sess.tx_state = .Aborted
+            }
+            let prob = error_to_problem(be_err, req_id)
+            if prob.status == 400u16 {
+                return make_problem_response(prob, [])
+            }
+            let failed_entry = StatementEntry {
+                statement_id: qid.clone()
+                state: "failed"
+                submitted_at: move submitted_at
+                started_at: .Some(move started_at)
+                finished_at: .Some(move finished_at)
+                result_kind: "none"
+                error: .Some(prob.clone())
+            }
+            sess.statements.insert(qid.clone(), move failed_entry)
+            if idem_key_opt is .Some(ik) {
+                sess.idem_stmts.insert(ik, IdemRecord { fingerprint: idem_fingerprint.clone(), resource_id: qid.clone() })
+            }
+            return make_problem_response(prob, [("Chargewire-Statement-Id", qid)])
+        }
+        .Ok(er) => {
+            sync_exec_session_updates(mut sess, er)
+
+            // Long-running / async pending statement handling (spec §6.2, §6.8, §6.9).
+            if er.async_pending {
+                if is_async {
+                    let aschema = er.arrow_schema ?? schema_to_arrow(er.schema)
+                    let schema_b64 = match (try encode_raw_arrow_schema_base64(aschema)) {
+                        .Ok(b64) => move b64
+                        .Err(ae) => return problem_resp(500u16, "internal_error", ae.message(), req_id)
+                    }
+                    let running_parts: Vec<ResultPartition> = [
+                        ResultPartition { batches: [], rows: 0u64, read_started: false },
+                    ]
+                    let tms = timeout_ms_opt ?? 0u64
+                    let deadline_ns = if tms > 0u64 { now_ns + tms * 1_000_000u64 } else { 0u64 }
+                    let st_entry = StatementEntry {
+                        statement_id: qid.clone()
+                        state: "running"
+                        submitted_at: move submitted_at
+                        started_at: .Some(move started_at)
+                        finished_at: .None
+                        result_kind: "rows"
+                        schema: .Some(er.schema)
+                        arrow_schema: .Some(move aschema)
+                        schema_b64: move schema_b64
+                        partitions: move running_parts
+                        counts_known: false
+                        retained
+                        timeout_deadline_ns: deadline_ns
+                        timeout_ms: tms
+                    }
+                    let doc = encode_statement_doc(st_entry)
+                    sess.statements.insert(qid.clone(), move st_entry)
+                    if idem_key_opt is .Some(ik) {
+                        sess.idem_stmts.insert(ik, IdemRecord { fingerprint: idem_fingerprint.clone(), resource_id: qid.clone() })
+                    }
+                    let loc = "/chargewire/v1/sessions/${sess.session_id}/statements/$qid"
+                    return json_response(
+                        201u16,
+                        move doc,
+                        [("Location", move loc), ("Chargewire-Statement-Id", qid)],
+                    )
+                }
+                if timeout_ms_opt is .Some(tms) && tms > 0u64 {
+                    let prob = StoredProblem {
+                        status: 409u16
+                        code: "statement_timeout"
+                        detail: "Statement exceeded timeout of ${tms}ms"
+                        cancel_reason: .Some("timeout")
+                        request_id: req_id.clone()
+                    }
+                    let st_entry = StatementEntry {
+                        statement_id: qid.clone()
+                        state: "cancelled"
+                        submitted_at: move submitted_at
+                        started_at: .Some(move started_at)
+                        finished_at: .Some(move finished_at)
+                        result_kind: "none"
+                        cancel_reason: .Some("timeout")
+                        error: .Some(prob.clone())
+                    }
+                    sess.statements.insert(qid.clone(), move st_entry)
+                    if idem_key_opt is .Some(ik) {
+                        sess.idem_stmts.insert(ik, IdemRecord { fingerprint: idem_fingerprint.clone(), resource_id: qid.clone() })
+                    }
+                    return make_problem_response(prob, [("Chargewire-Statement-Id", qid)])
+                }
+            }
+
+            if er.kind is .Rows {
+                let aschema = er.arrow_schema ?? schema_to_arrow(er.schema)
+                let schema_b64 = match (try encode_raw_arrow_schema_base64(aschema)) {
+                    .Ok(b64) => move b64
+                    .Err(ae) => return problem_resp(500u16, "internal_error", ae.message(), req_id)
+                }
+                let (parts, part_order) = partition_batches(er.batches.view_of(), req_partitions, req_order)
+                let k = parts.len()
+                let exp_str: Option<str> = if retained { .Some(future_rfc3339(cfg.result_retention_s)) } else { .None }
+                let exp_ns: u64 = if retained { finished_ns + cfg.result_retention_s * 1_000_000_000u64 } else { 0u64 }
+
+                if is_streamed {
+                    let part0_bytes = match (try encode_arrow_stream_typed(aschema, parts[0u64].batches.view_of(), codec_name)) {
+                        .Ok(bs) => move bs
+                        .Err(ae) => return problem_resp(500u16, "internal_error", ae.message(), req_id)
+                    }
+                    parts[0u64].read_started = true
+                    let st_entry = StatementEntry {
+                        statement_id: qid.clone()
+                        state: "succeeded"
+                        submitted_at: move submitted_at
+                        started_at: .Some(move started_at)
+                        finished_at: .Some(move finished_at)
+                        result_kind: "rows"
+                        schema: .Some(er.schema)
+                        arrow_schema: .Some(move aschema)
+                        schema_b64: move schema_b64
+                        partitions: move parts
+                        partition_order: part_order.clone()
+                        retained
+                        expires_at: move exp_str
+                        expires_at_ns: exp_ns
+                    }
+                    sess.statements.insert(qid.clone(), move st_entry)
+                    if idem_key_opt is .Some(ik) {
+                        sess.idem_stmts.insert(ik, IdemRecord { fingerprint: idem_fingerprint.clone(), resource_id: qid.clone() })
+                    }
+                    let hdrs: Vec<(str, str)> = [
+                        ("Content-Type", MEDIA_ARROW),
+                        ("Chargewire-Statement-Id", qid),
+                        ("Chargewire-IPC-Compression", codec_name),
+                    ]
+                    if k > 1u64 {
+                        hdrs.push(("Chargewire-Result-Partitions", "$k"))
+                        if part_order is .Some(po) {
+                            hdrs.push(("Chargewire-Result-Order", po))
+                        }
+                    }
+                    return HttpResponse { status: 200u16, headers: move hdrs, body: move part0_bytes }
+                }
+
+                let st_entry = StatementEntry {
+                    statement_id: qid.clone()
+                    state: "succeeded"
+                    submitted_at: move submitted_at
+                    started_at: .Some(move started_at)
+                    finished_at: .Some(move finished_at)
+                    result_kind: "rows"
+                    schema: .Some(er.schema)
+                    arrow_schema: .Some(move aschema)
+                    schema_b64: move schema_b64
+                    partitions: move parts
+                    partition_order: move part_order
+                    retained
+                    expires_at: move exp_str
+                    expires_at_ns: exp_ns
+                }
+                let doc = encode_statement_doc(st_entry)
+                sess.statements.insert(qid.clone(), move st_entry)
+                if idem_key_opt is .Some(ik) {
+                    sess.idem_stmts.insert(ik, IdemRecord { fingerprint: idem_fingerprint.clone(), resource_id: qid.clone() })
+                }
+                let loc = "/chargewire/v1/sessions/${sess.session_id}/statements/$qid"
+                return json_response(
+                    201u16,
+                    move doc,
+                    [("Location", move loc), ("Chargewire-Statement-Id", qid)],
+                )
+            }
+
+            let st_entry = StatementEntry {
+                statement_id: qid.clone()
+                state: "succeeded"
+                submitted_at: move submitted_at
+                started_at: .Some(move started_at)
+                finished_at: .Some(move finished_at)
+                result_kind: "update"
+                rows_affected: er.rows_affected
+            }
+            let doc = encode_statement_doc(st_entry)
+            sess.statements.insert(qid.clone(), move st_entry)
+            if idem_key_opt is .Some(ik) {
+                sess.idem_stmts.insert(ik, IdemRecord { fingerprint: idem_fingerprint.clone(), resource_id: qid.clone() })
+            }
+            if is_streamed {
+                return json_response(200u16, move doc, [("Chargewire-Statement-Id", qid)])
+            }
+            let loc = "/chargewire/v1/sessions/${sess.session_id}/statements/$qid"
+            json_response(
+                201u16,
+                move doc,
+                [("Location", move loc), ("Chargewire-Statement-Id", qid)],
+            )
+        }
+    }
+}
+
+priv fn handle_submit_statement(
+    cfg: Config,
+    mut sess: SessionState,
+    req: HttpRequest,
+    now_ns: u64,
+    req_id: str,
+) -> HttpResponse needs { SqlBackend, std.sys.Clock, std.sys.Random } {
+    if cfg.draining {
+        return problem_resp(503u16, "server_draining", "Server is draining and not accepting new statements", req_id)
+    }
+    if req.body.is_empty() {
+        return problem_resp(400u16, "bad_request", "Request body is required", req_id)
+    }
+    let cur = std.json.Cursor.new(req.body.view_of())
+    if !((try cur.kind()) is .Ok(.Object)) {
+        return problem_resp(400u16, "bad_request", "Request body must be a JSON object", req_id)
+    }
+    let sql_opt = (try cur.opt_str("sql")).ok() ?? .None
+    let .Some(raw_sql) = sql_opt else {
+        return problem_resp(400u16, "bad_request", "Missing required string field 'sql'", req_id)
+    }
+    let params = match (try cur.opt_field("parameters")) {
+        .Ok(.Some(pc)) => match (try parse_parameters_cursor(pc)) {
+            .Ok(bp) => move bp
+            .Err(ae) => return problem_resp(400u16, "bad_request", ae.message(), req_id)
+        }
+        .Ok(.None) => SqlParams.None
+        .Err(_) => return problem_resp(400u16, "bad_request", "Invalid parameters JSON", req_id)
+    }
+    let bound_sql = match (try bind_sql_parameters(raw_sql, params)) {
+        .Ok(bs) => move bs
+        .Err(ae) => return problem_resp(400u16, "bad_request", ae.message(), req_id)
+    }
+    let body_str = std.text.from_utf8_lossy(req.body.view_of())
+    let fp = "stmt:${sess.session_id}:$body_str"
+    run_and_respond_statement(cfg, mut sess, req, bound_sql, fp, now_ns, req_id)
+}
+
+priv fn handle_get_result(
+    mut sess: SessionState,
+    qid: str,
+    req: HttpRequest,
+    now_ns: u64,
+    req_id: str,
+) -> HttpResponse needs { std.sys.Clock } {
+    let qparams = parse_query_params(req.query)
+    let part_idx: u64 = 0u64
+    if qparams.get_view("partition") is .Some(pv) && !pv.is_empty() {
+        let .Some(p) = (try std.num.parse_u64(pv.to_owned())).ok() else {
+            return problem_resp(400u16, "bad_request", "Invalid 'partition' query parameter", req_id)
+        }
+        part_idx = p
+    }
+    let from_batch: u64 = 0u64
+    if qparams.get_view("from_batch") is .Some(bv) && !bv.is_empty() {
+        let .Some(b) = (try std.num.parse_u64(bv.to_owned())).ok() else {
+            return problem_resp(400u16, "bad_request", "Invalid 'from_batch' query parameter", req_id)
+        }
+        from_batch = b
+    }
+
+    let .Some(st) = sess.statements.remove(qid) else {
+        return problem_resp(404u16, "statement_not_found", "Statement '$qid' not found", req_id)
+    }
+    if st.state == "running" && st.timeout_deadline_ns > 0u64 && now_ns >= st.timeout_deadline_ns {
+        st.state = "cancelled"
+        st.finished_at = .Some(now_rfc3339())
+        st.result_kind = "none"
+        st.cancel_reason = .Some("timeout")
+        st.error = .Some(StoredProblem {
+            status: 409u16
+            code: "statement_timeout"
+            detail: "Statement exceeded timeout of ${st.timeout_ms}ms"
+            cancel_reason: .Some("timeout")
+            request_id: req_id.clone()
+        })
+    }
+    if st.state == "queued" || st.state == "running" {
+        sess.statements.insert(qid.clone(), move st)
+        return problem_resp(409u16, "result_not_ready", "Statement '$qid' result is not ready yet", req_id)
+    }
+    if st.state == "failed" || st.state == "cancelled" {
+        let err = st.error.clone() ?? StoredProblem {
+            status: 422u16
+            code: "execution_error"
+            detail: "Statement failed"
+            request_id: req_id.clone()
+        }
+        sess.statements.insert(qid.clone(), move st)
+        return make_problem_response(err, [])
+    }
+    if st.result_kind != "rows" {
+        sess.statements.insert(qid.clone(), move st)
+        return problem_resp(400u16, "bad_request", "Statement '$qid' does not return rows", req_id)
+    }
+    if part_idx >= st.partitions.len() {
+        sess.statements.insert(qid.clone(), move st)
+        return problem_resp(404u16, "partition_not_found", "Partition $part_idx not found", req_id)
+    }
+    if !st.retained {
+        if from_batch > 0u64 || st.partitions[part_idx].read_started {
+            sess.statements.insert(qid.clone(), move st)
+            return problem_resp(
+                409u16,
+                "result_not_resumable",
+                "Unretained result cannot be re-read or resumed from batch $from_batch",
+                req_id,
+            )
+        }
+        st.partitions[part_idx].read_started = true
+    } else if st.expires_at_ns > 0u64 && now_ns >= st.expires_at_ns {
+        sess.statements.insert(qid.clone(), move st)
+        return problem_resp(410u16, "result_expired", "Retained result has expired", req_id)
+    }
+
+    let (codec_name, _) = parse_ipc_compression_header(
+        get_header(req.headers.view_of(), "Chargewire-IPC-Compression") ?? "",
+    )
+    let schema = st.schema.clone() ?? Schema.new([])
+    let aschema = st.arrow_schema.clone() ?? schema_to_arrow(schema)
+    let sliced: Vec<RowBatch> = []
+    let pbatches = st.partitions[part_idx].batches.view_of()
+    if from_batch < pbatches.len() {
+        for bi in from_batch..pbatches.len() {
+            sliced.push(pbatches[bi].clone())
+        }
+    }
+    sess.statements.insert(qid.clone(), move st)
+
+    let bytes = match (try encode_arrow_stream_typed(aschema, sliced.view_of(), codec_name)) {
+        .Ok(bs) => move bs
+        .Err(ae) => return problem_resp(500u16, "internal_error", ae.message(), req_id)
+    }
+    HttpResponse {
+        status: 200u16
+        headers: [
+            ("Content-Type", MEDIA_ARROW),
+            ("Chargewire-IPC-Compression", codec_name),
+            ("Cache-Control", "no-store"),
+        ]
+        body: move bytes
+    }
+}
+
+priv fn handle_prepare_statement(
+    mut sess: SessionState,
+    req: HttpRequest,
+    req_id: str,
+) -> HttpResponse needs { SqlBackend, std.sys.Random } {
+    if req.body.is_empty() {
+        return problem_resp(400u16, "bad_request", "Request body is required", req_id)
+    }
+    let cur = std.json.Cursor.new(req.body.view_of())
+    if !((try cur.kind()) is .Ok(.Object)) {
+        return problem_resp(400u16, "bad_request", "Request body must be a JSON object", req_id)
+    }
+    let sql_opt = (try cur.opt_str("sql")).ok() ?? .None
+    let .Some(raw_sql) = sql_opt else {
+        return problem_resp(400u16, "bad_request", "Missing required string field 'sql'", req_id)
+    }
+    let info = match (try SqlBackend.prepare(session_context(sess), raw_sql)) {
+        .Ok(pi) => move pi
+        .Err(e) => return make_problem_response(error_to_problem(e, req_id), [])
+    }
+    let param_b64 = match (try encode_raw_arrow_schema_base64(info.parameter_schema)) {
+        .Ok(b64) => move b64
+        .Err(ae) => return problem_resp(500u16, "internal_error", ae.message(), req_id)
+    }
+    let res_schema_b64: Option<str> = match info.result_schema {
+        .Some(ras) => (try encode_raw_arrow_schema_base64(ras)).ok()
+        .None => .None
+    }
+
+    let pid = new_id("p")
+    let entry = PreparedEntry {
+        prepared_id: pid.clone()
+        sql: raw_sql
+        param_names: info.param_names
+        result_kind: info.result_kind
+        result_arrow_schema: info.result_schema
+    }
+    sess.prepared.insert(pid.clone(), move entry)
+
+    let w = std.json.Writer.new()
+    w.object() { mw =>
+        mw.field_str("prepared_id", pid)
+        mw.field_str("parameter_schema", param_b64)
+        if res_schema_b64 is .Some(rb) {
+            mw.field_str("result_schema", rb)
+        } else {
+            mw.field_null("result_schema")
+        }
+        if info.result_kind is .Some(rk) {
+            mw.field_str("result_kind", rk.label())
+        } else {
+            mw.field_null("result_kind")
+        }
+    }
+    let loc = "/chargewire/v1/sessions/${sess.session_id}/prepared/$pid"
+    json_response(201u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [("Location", move loc)])
+}
+
+priv fn handle_execute_prepared(
+    cfg: Config,
+    mut sess: SessionState,
+    pid: str,
+    req: HttpRequest,
+    now_ns: u64,
+    req_id: str,
+) -> HttpResponse needs { SqlBackend, std.sys.Clock, std.sys.Random } {
+    let .Some(prep_view) = sess.prepared.get_view(pid) else {
+        return problem_resp(404u16, "prepared_not_found", "Prepared statement '$pid' not found", req_id)
+    }
+    let prep = prep_view.to_owned()
+    let ctype = ascii_lower(get_header(req.headers.view_of(), "Content-Type") ?? "")
+
+    if ctype.starts_with(MEDIA_ARROW) {
+        if validate_query_tag(get_header(req.headers.view_of(), "Chargewire-Query-Tag"), req_id) is .Some(err) {
+            return err
+        }
+        let (param_aschema, batches) = match (try decode_arrow_batches_strict(req.body.view_of())) {
+            .Ok(v) => move v
+            .Err(ae) => match ae {
+                .UnsupportedType { message } => return problem_resp(415u16, "unsupported_arrow_type", message, req_id)
+                _ => return problem_resp(400u16, "bad_request", ae.message(), req_id)
+            }
+        }
+        let total_param_rows: u64 = 0u64
+        for bi in 0..batches.len() { total_param_rows += batches[bi].num_rows() }
+
+        let (is_async, _) = parse_prefer_header(get_header(req.headers.view_of(), "Prefer"))
+        let wants_arrow = accept_wants_arrow(get_header(req.headers.view_of(), "Accept"))
+        let is_streamed = wants_arrow && !is_async
+        let retain_opt: Option<bool> = match get_header(req.headers.view_of(), "Chargewire-Retain-Result") {
+            .Some(rr) => {
+                let l = ascii_lower(rr.trim())
+                if l == "true" { .Some(true) } else if l == "false" { .Some(false) } else { .None }
+            }
+            .None => .None
+        }
+        let retained = retain_opt ?? !is_streamed
+        let (codec_name, _) = parse_ipc_compression_header(
+            get_header(req.headers.view_of(), "Chargewire-IPC-Compression") ?? "",
+        )
+        let is_rows = match prep.result_kind {
+            .Some(.Rows) => true
+            _ => false
+        }
+
+        let qid = new_id("q")
+        let submitted_at = now_rfc3339()
+        let started_at = submitted_at.clone()
+
+        if total_param_rows == 0u64 {
+            let finished_at = now_rfc3339()
+            let finished_ns = std.sys.Clock.now()
+            if is_rows {
+                let raschema = prep.result_arrow_schema ?? arrow.Schema.new([])
+                let sb64 = (try encode_raw_arrow_schema_base64(raschema)).ok() ?? ""
+                let exp_str: Option<str> = if retained { .Some(future_rfc3339(cfg.result_retention_s)) } else { .None }
+                let exp_ns: u64 = if retained { finished_ns + cfg.result_retention_s * 1_000_000_000u64 } else { 0u64 }
+                let parts: Vec<ResultPartition> = [ResultPartition { batches: [], rows: 0u64, read_started: is_streamed }]
+                let st_entry = StatementEntry {
+                    statement_id: qid.clone()
+                    state: "succeeded"
+                    submitted_at: move submitted_at
+                    started_at: .Some(move started_at)
+                    finished_at: .Some(move finished_at)
+                    result_kind: "rows"
+                    arrow_schema: .Some(raschema.clone())
+                    schema_b64: move sb64
+                    partitions: move parts
+                    retained
+                    expires_at: move exp_str
+                    expires_at_ns: exp_ns
+                }
+                if is_streamed {
+                    let empty_batches: Vec<RowBatch> = []
+                    let bs = match (try encode_arrow_stream_typed(raschema, empty_batches.view_of(), codec_name)) {
+                        .Ok(v) => move v
+                        .Err(ae) => return problem_resp(500u16, "internal_error", ae.message(), req_id)
+                    }
+                    sess.statements.insert(qid.clone(), move st_entry)
+                    return HttpResponse {
+                        status: 200u16
+                        headers: [
+                            ("Content-Type", MEDIA_ARROW),
+                            ("Chargewire-Statement-Id", qid),
+                            ("Chargewire-IPC-Compression", codec_name),
+                        ]
+                        body: move bs
+                    }
+                }
+                let doc = encode_statement_doc(st_entry)
+                sess.statements.insert(qid.clone(), move st_entry)
+                let loc = "/chargewire/v1/sessions/${sess.session_id}/statements/$qid"
+                return json_response(201u16, move doc, [("Location", move loc), ("Chargewire-Statement-Id", qid)])
+            }
+            let st_entry = StatementEntry {
+                statement_id: qid.clone()
+                state: "succeeded"
+                submitted_at: move submitted_at
+                started_at: .Some(move started_at)
+                finished_at: .Some(move finished_at)
+                result_kind: "update"
+                rows_affected: .Some(0u64)
+            }
+            let doc = encode_statement_doc(st_entry)
+            sess.statements.insert(qid.clone(), move st_entry)
+            if is_streamed {
+                return json_response(200u16, move doc, [("Chargewire-Statement-Id", qid)])
+            }
+            let loc = "/chargewire/v1/sessions/${sess.session_id}/statements/$qid"
+            return json_response(201u16, move doc, [("Location", move loc), ("Chargewire-Statement-Id", qid)])
+        }
+
+        let combined_schema: Option<Schema> = .None
+        let combined_aschema: Option<arrow.Schema> = .None
+        let combined_batches: Vec<RowBatch> = []
+        let total_affected: u64 = 0u64
+
+        for bi in 0..batches.len() {
+            let batch = batches[bi]
+            let nrows = batch.num_rows()
+            let ncols = batch.num_columns()
+            for r in 0..nrows {
+                let row_lits: Vec<str> = Vec.with_capacity(ncols)
+                for c in 0..ncols {
+                    let lit = match (try arrow_cell_to_sql_literal_with_field(param_aschema.fields[c], batch.column(c).to_owned(), r)) {
+                        .Ok(l) => move l
+                        .Err(ae) => match ae {
+                            .UnsupportedType { message } => return problem_resp(415u16, "unsupported_arrow_type", message, req_id)
+                            _ => return problem_resp(400u16, "bad_request", ae.message(), req_id)
+                        }
+                    }
+                    row_lits.push(move lit)
+                }
+                let has_named_params = !prep.param_names.is_empty() && !prep.param_names[0u64].starts_with("$")
+                let bp = if has_named_params {
+                    let nmap: Map<str, str> = Map.new()
+                    let bfields = batch.schema().fields
+                    for c in 0..ncols {
+                        nmap.insert(bfields[c].name.clone(), row_lits[c].clone())
+                    }
+                    SqlParams.Named(move nmap)
+                } else {
+                    SqlParams.Positional(move row_lits)
+                }
+                let bound_sql = match (try bind_sql_parameters(prep.sql, bp)) {
+                    .Ok(bs) => move bs
+                    .Err(ae) => return problem_resp(400u16, "bad_request", ae.message(), req_id)
+                }
+                match (try SqlBackend.execute(session_context(sess), bound_sql, false, .None)) {
+                    .Ok(er) => {
+                        sync_exec_session_updates(mut sess, er)
+                        if er.kind is .Rows || is_rows {
+                            if combined_schema.is_none() {
+                                combined_schema = .Some(er.schema.clone())
+                            }
+                            if combined_aschema.is_none() {
+                                combined_aschema = match er.arrow_schema {
+                                    .Some(a) => .Some(move a)
+                                    .None => .Some(schema_to_arrow(er.schema))
+                                }
+                            }
+                            for b in er.batches {
+                                if b.row_count > 0 { combined_batches.push(b.clone()) }
+                            }
+                        } else {
+                            total_affected += er.rows_affected ?? 0u64
+                        }
+                    }
+                    .Err(be_err) => {
+                        if sess.tx_state is .Open { sess.tx_state = .Aborted }
+                        let prob = error_to_problem(be_err, req_id)
+                        let finished_at = now_rfc3339()
+                        let failed_st = StatementEntry {
+                            statement_id: qid.clone()
+                            state: "failed"
+                            submitted_at: move submitted_at
+                            started_at: .Some(move started_at)
+                            finished_at: .Some(move finished_at)
+                            result_kind: "none"
+                            error: .Some(prob.clone())
+                        }
+                        sess.statements.insert(qid.clone(), move failed_st)
+                        return make_problem_response(prob, [("Chargewire-Statement-Id", qid)])
+                    }
+                }
+            }
+        }
+        let finished_at = now_rfc3339()
+        let finished_ns = std.sys.Clock.now()
+
+        if is_rows {
+            let final_schema = combined_schema ?? Schema.new([])
+            let final_aschema = combined_aschema ?? (prep.result_arrow_schema ?? schema_to_arrow(final_schema))
+            let sb64 = (try encode_raw_arrow_schema_base64(final_aschema)).ok() ?? ""
+            let (parts, part_order) = partition_batches(combined_batches.view_of(), 1u64, "preserve")
+            let exp_str: Option<str> = if retained { .Some(future_rfc3339(cfg.result_retention_s)) } else { .None }
+            let exp_ns: u64 = if retained { finished_ns + cfg.result_retention_s * 1_000_000_000u64 } else { 0u64 }
+            if is_streamed {
+                let bytes = match (try encode_arrow_stream_typed(final_aschema, parts[0u64].batches.view_of(), codec_name)) {
+                    .Ok(bs) => move bs
+                    .Err(ae) => return problem_resp(500u16, "internal_error", ae.message(), req_id)
+                }
+                parts[0u64].read_started = true
+                let st_entry = StatementEntry {
+                    statement_id: qid.clone()
+                    state: "succeeded"
+                    submitted_at: move submitted_at
+                    started_at: .Some(move started_at)
+                    finished_at: .Some(move finished_at)
+                    result_kind: "rows"
+                    schema: .Some(final_schema)
+                    arrow_schema: .Some(move final_aschema)
+                    schema_b64: move sb64
+                    partitions: move parts
+                    partition_order: move part_order
+                    retained
+                    expires_at: move exp_str
+                    expires_at_ns: exp_ns
+                }
+                sess.statements.insert(qid.clone(), move st_entry)
+                return HttpResponse {
+                    status: 200u16
+                    headers: [
+                        ("Content-Type", MEDIA_ARROW),
+                        ("Chargewire-Statement-Id", qid),
+                        ("Chargewire-IPC-Compression", codec_name),
+                    ]
+                    body: move bytes
+                }
+            }
+            let st_entry = StatementEntry {
+                statement_id: qid.clone()
+                state: "succeeded"
+                submitted_at: move submitted_at
+                started_at: .Some(move started_at)
+                finished_at: .Some(move finished_at)
+                result_kind: "rows"
+                schema: .Some(final_schema)
+                arrow_schema: .Some(move final_aschema)
+                schema_b64: move sb64
+                partitions: move parts
+                partition_order: move part_order
+                retained
+                expires_at: move exp_str
+                expires_at_ns: exp_ns
+            }
+            let doc = encode_statement_doc(st_entry)
+            sess.statements.insert(qid.clone(), move st_entry)
+            let loc = "/chargewire/v1/sessions/${sess.session_id}/statements/$qid"
+            return json_response(201u16, move doc, [("Location", move loc), ("Chargewire-Statement-Id", qid)])
+        }
+
+        let st_entry = StatementEntry {
+            statement_id: qid.clone()
+            state: "succeeded"
+            submitted_at: move submitted_at
+            started_at: .Some(move started_at)
+            finished_at: .Some(move finished_at)
+            result_kind: "update"
+            rows_affected: .Some(total_affected)
+        }
+        let doc = encode_statement_doc(st_entry)
+        sess.statements.insert(qid.clone(), move st_entry)
+        if is_streamed {
+            return json_response(200u16, move doc, [("Chargewire-Statement-Id", qid)])
+        }
+        let loc = "/chargewire/v1/sessions/${sess.session_id}/statements/$qid"
+        return json_response(201u16, move doc, [("Location", move loc), ("Chargewire-Statement-Id", qid)])
+    }
+
+    // JSON body (or empty body)
+    let params = if req.body.is_empty() {
+        SqlParams.None
+    } else {
+        let cur = std.json.Cursor.new(req.body.view_of())
+        if !((try cur.kind()) is .Ok(.Object)) {
+            return problem_resp(400u16, "bad_request", "Request body must be a JSON object", req_id)
+        }
+        match (try cur.opt_field("parameters")) {
+            .Ok(.Some(pc)) => match (try parse_parameters_cursor(pc)) {
+                .Ok(bp) => move bp
+                .Err(ae) => return problem_resp(400u16, "bad_request", ae.message(), req_id)
+            }
+            .Ok(.None) => SqlParams.None
+            .Err(_) => return problem_resp(400u16, "bad_request", "Invalid parameters JSON", req_id)
+        }
+    }
+    let bound_sql = match (try bind_sql_parameters(prep.sql, params)) {
+        .Ok(bs) => move bs
+        .Err(ae) => return problem_resp(400u16, "bad_request", ae.message(), req_id)
+    }
+    let body_str = std.text.from_utf8_lossy(req.body.view_of())
+    let fp = "prep:${sess.session_id}:$pid:$body_str"
+    run_and_respond_statement(cfg, mut sess, req, bound_sql, fp, now_ns, req_id)
+}
+
+// ============================================================================
+// Single & Partitioned Bulk Ingest Handlers (Spec §8)
+// ============================================================================
+
+priv fn handle_single_ingest(
+    mut sess: SessionState,
+    req: HttpRequest,
+    req_id: str,
+) -> HttpResponse needs { SqlBackend } {
+    if validate_query_tag(get_header(req.headers.view_of(), "Chargewire-Query-Tag"), req_id) is .Some(err) {
+        return err
+    }
+    let q = parse_query_params(req.query)
+    let table_name = (q.lookup("table") ?? "").trim()
+    if table_name.is_empty() {
+        return problem_resp(400u16, "bad_request", "Query parameter 'table' is required", req_id)
+    }
+    let cat = (q.lookup("catalog") ?? "").trim()
+    let sch = (q.lookup("schema") ?? "").trim()
+    let mode_raw = (q.lookup("mode") ?? "create_append").trim()
+    let .Some(mode) = IngestMode.parse(mode_raw) else {
+        return problem_resp(400u16, "bad_request", "Invalid ingest mode '$mode_raw'", req_id)
+    }
+    let temporary = false
+    if q.get_view("temporary") is .Some(tv) {
+        let tl = ascii_lower(tv.to_owned().trim())
+        if tl == "true" { temporary = true }
+        else if tl == "false" || tl.is_empty() { temporary = false }
+        else { return problem_resp(400u16, "bad_request", "Query parameter 'temporary' must be boolean", req_id) }
+    }
+
+    let fp = "ingest:$cat:$sch:$table_name:${mode.label()}:$temporary"
+    let idem_key_opt = get_header(req.headers.view_of(), "Idempotency-Key")
+    if idem_key_opt is .Some(ik) {
+        if ik.len() > 255u64 {
+            return problem_resp(400u16, "bad_request", "Idempotency-Key exceeds 255 characters", req_id)
+        }
+        if sess.idem_ingests.get_view(ik) is .Some(rec) {
+            if rec.fingerprint != fp {
+                return problem_resp(422u16, "idempotency_key_reused", "Idempotency-Key '$ik' reused with different ingest target", req_id)
+            }
+            let w = std.json.Writer.new()
+            w.object() { mw => mw.field_u64("rows_ingested", rec.rows_ingested) }
+            return json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [])
+        }
+    }
+
+    let (aschema, dschema, batches) = match (try decode_arrow_stream_with_schema(req.body.view_of())) {
+        .Ok(v) => move v
+        .Err(ae) => match ae {
+            .UnsupportedType { message } => return problem_resp(415u16, "unsupported_arrow_type", message, req_id)
+            _ => return problem_resp(400u16, "bad_request", ae.message(), req_id)
+        }
+    }
+
+    let target = IngestTarget { table: table_name, catalog: cat, schema: sch, mode, temporary }
+    match (try SqlBackend.ingest(session_context(sess), target, aschema, dschema, batches.view_of())) {
+        .Ok(rows) => {
+            if idem_key_opt is .Some(ik) {
+                sess.idem_ingests.insert(ik, IdemRecord { fingerprint: fp, resource_id: "", rows_ingested: rows })
+            }
+            let w = std.json.Writer.new()
+            w.object() { mw => mw.field_u64("rows_ingested", rows) }
+            json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [])
+        }
+        .Err(e) => make_problem_response(error_to_problem(e, req_id), [])
+    }
+}
+
+priv fn handle_open_ingest(
+    mut sess: SessionState,
+    req: HttpRequest,
+    req_id: str,
+) -> HttpResponse needs { std.sys.Random } {
+    if validate_query_tag(get_header(req.headers.view_of(), "Chargewire-Query-Tag"), req_id) is .Some(err) {
+        return err
+    }
+    if req.body.is_empty() {
+        return problem_resp(400u16, "bad_request", "Request body is required", req_id)
+    }
+    let cur = std.json.Cursor.new(req.body.view_of())
+    if !((try cur.kind()) is .Ok(.Object)) {
+        return problem_resp(400u16, "bad_request", "Request body must be a JSON object", req_id)
+    }
+    let table_opt = (try cur.opt_str("table")).ok() ?? .None
+    let .Some(table_raw) = table_opt else {
+        return problem_resp(400u16, "bad_request", "Missing required string field 'table'", req_id)
+    }
+    let table_name = table_raw.trim()
+    if table_name.is_empty() {
+        return problem_resp(400u16, "bad_request", "Field 'table' must be non-empty", req_id)
+    }
+    let cat = ((try cur.opt_str("catalog")).ok() ?? .None) ?? ""
+    let sch = ((try cur.opt_str("schema")).ok() ?? .None) ?? ""
+    let mode_raw = (((try cur.opt_str("mode")).ok() ?? .None) ?? "create_append").trim()
+    let .Some(mode) = IngestMode.parse(mode_raw) else {
+        return problem_resp(400u16, "bad_request", "Invalid ingest mode '$mode_raw'", req_id)
+    }
+    let temporary = ((try cur.opt_bool("temporary")).ok() ?? .None) ?? false
+
+    let fp = "open:$cat:$sch:$table_name:${mode.label()}:$temporary"
+    let idem_key_opt = get_header(req.headers.view_of(), "Idempotency-Key")
+    if idem_key_opt is .Some(ik) {
+        if ik.len() > 255u64 {
+            return problem_resp(400u16, "bad_request", "Idempotency-Key exceeds 255 characters", req_id)
+        }
+        if sess.idem_open_ingests.get_view(ik) is .Some(rec) {
+            if rec.fingerprint != fp {
+                return problem_resp(422u16, "idempotency_key_reused", "Idempotency-Key '$ik' reused with different ingest target", req_id)
+            }
+            if sess.ingests.get_view(rec.resource_id) is .Some(existing) {
+                return json_response(200u16, encode_ingest_doc(existing.to_owned()), [])
+            }
+        }
+    }
+
+    let iid = new_id("i")
+    let entry = PartitionedIngestEntry {
+        ingest_id: iid.clone()
+        target: IngestTarget { table: table_name, catalog: cat, schema: sch, mode, temporary }
+        state: "open"
+    }
+    let doc = encode_ingest_doc(entry)
+    sess.ingests.insert(iid.clone(), move entry)
+    if idem_key_opt is .Some(ik) {
+        sess.idem_open_ingests.insert(ik, IdemRecord { fingerprint: fp, resource_id: iid.clone() })
+    }
+    let loc = "/chargewire/v1/sessions/${sess.session_id}/ingests/$iid"
+    json_response(201u16, move doc, [("Location", move loc)])
+}
+
+priv fn handle_upload_ingest_part(
+    mut sess: SessionState,
+    iid: str,
+    part_str: str,
+    req: HttpRequest,
+    req_id: str,
+) -> HttpResponse {
+    let .Some(part_num) = (try std.num.parse_u64(part_str)).ok() else {
+        return problem_resp(400u16, "bad_request", "Invalid part number '$part_str'", req_id)
+    }
+    if part_num > 255u64 {
+        return problem_resp(400u16, "bad_request", "Part number must be between 0 and 255", req_id)
+    }
+    let .Some(ing) = sess.ingests.remove(iid) else {
+        return problem_resp(404u16, "ingest_not_found", "Ingest '$iid' not found", req_id)
+    }
+    if ing.state == "failed" {
+        let err = ing.error.clone() ?? StoredProblem {
+            status: 400u16
+            code: "bad_request"
+            detail: "Ingest failed"
+            request_id: req_id.clone()
+        }
+        sess.ingests.insert(iid.clone(), move ing)
+        return make_problem_response(err, [])
+    }
+    if ing.state != "open" {
+        sess.ingests.insert(iid.clone(), move ing)
+        return problem_resp(409u16, "bad_request", "Ingest '$iid' is not open", req_id)
+    }
+
+    let idem_key_opt = get_header(req.headers.view_of(), "Idempotency-Key")
+    if ing.parts.get_view(part_num) is .Some(existing_part) {
+        if idem_key_opt is .Some(ik) && existing_part.idempotency_key is .Some(prev_ik) && ik == prev_ik {
+            let rows = existing_part.rows_received
+            sess.ingests.insert(iid.clone(), move ing)
+            let w = std.json.Writer.new()
+            w.object() { mw =>
+                mw.field_u64("part", part_num)
+                mw.field_u64("rows_received", rows)
+            }
+            return json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [])
+        }
+        sess.ingests.insert(iid.clone(), move ing)
+        return problem_resp(409u16, "ingest_part_exists", "Part $part_num already uploaded", req_id)
+    }
+
+    let decoded = try decode_arrow_stream_with_schema(req.body.view_of())
+    match move decoded {
+        .Err(ae) => {
+            let prob = match ae {
+                .UnsupportedType { message } => StoredProblem {
+                    status: 415u16
+                    code: "unsupported_arrow_type"
+                    detail: message.clone()
+                    request_id: req_id.clone()
+                }
+                _ => StoredProblem {
+                    status: 400u16
+                    code: "bad_request"
+                    detail: "part $part_num: ${ae.message()}"
+                    request_id: req_id.clone()
+                }
+            }
+            ing.state = "failed"
+            ing.error = .Some(prob.clone())
+            sess.ingests.insert(iid.clone(), move ing)
+            return make_problem_response(prob, [])
+        }
+        .Ok((aschema, dschema, batches)) => {
+            if ing.arrow_schema is .Some(ref_schema) {
+                if !schemas_compatible(ref_schema, aschema) {
+                    let prob = StoredProblem {
+                        status: 400u16
+                        code: "bad_request"
+                        detail: "part $part_num schema does not match ingest schema"
+                        request_id: req_id.clone()
+                    }
+                    ing.state = "failed"
+                    ing.error = .Some(prob.clone())
+                    sess.ingests.insert(iid.clone(), move ing)
+                    return make_problem_response(prob, [])
+                }
+            } else {
+                ing.arrow_schema = .Some(move aschema)
+                ing.schema = .Some(move dschema)
+            }
+            let rows: u64 = 0u64
+            for i in 0..batches.len() { rows += batches[i].row_count }
+            ing.parts.insert(
+                part_num,
+                IngestPartData {
+                    part: part_num
+                    rows_received: rows
+                    batches: move batches
+                    idempotency_key: idem_key_opt
+                },
+            )
+            sess.ingests.insert(iid.clone(), move ing)
+            let w = std.json.Writer.new()
+            w.object() { mw =>
+                mw.field_u64("part", part_num)
+                mw.field_u64("rows_received", rows)
+            }
+            json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [])
+        }
+    }
+}
+
+priv fn handle_commit_ingest(
+    mut sess: SessionState,
+    iid: str,
+    req: HttpRequest,
+    req_id: str,
+) -> HttpResponse needs { SqlBackend } {
+    if req.body.is_empty() {
+        return problem_resp(400u16, "bad_request", "Request body is required", req_id)
+    }
+    let cur = std.json.Cursor.new(req.body.view_of())
+    if !((try cur.kind()) is .Ok(.Object)) {
+        return problem_resp(400u16, "bad_request", "Request body must be a JSON object", req_id)
+    }
+    let pc_opt = (try cur.opt_u64("part_count")).ok() ?? .None
+    let .Some(part_count) = pc_opt else {
+        return problem_resp(400u16, "bad_request", "Missing required integer 'part_count'", req_id)
+    }
+    if part_count < 1u64 || part_count > 256u64 {
+        return problem_resp(400u16, "bad_request", "'part_count' must be between 1 and 256", req_id)
+    }
+
+    let .Some(ing) = sess.ingests.remove(iid) else {
+        return problem_resp(404u16, "ingest_not_found", "Ingest '$iid' not found", req_id)
+    }
+    if ing.state == "committed" {
+        let rows = ing.rows_ingested
+        sess.ingests.insert(iid.clone(), move ing)
+        let w = std.json.Writer.new()
+        w.object() { mw => mw.field_u64("rows_ingested", rows) }
+        return json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [])
+    }
+    if ing.state == "failed" {
+        let err = ing.error.clone() ?? StoredProblem {
+            status: 400u16
+            code: "bad_request"
+            detail: "Ingest failed"
+            request_id: req_id.clone()
+        }
+        sess.ingests.insert(iid.clone(), move ing)
+        return make_problem_response(err, [])
+    }
+
+    if ing.parts.len() != part_count {
+        sess.ingests.insert(iid.clone(), move ing)
+        return problem_resp(409u16, "ingest_incomplete", "Not all parts 0..${part_count - 1} have finished", req_id)
+    }
+    for p in 0..part_count {
+        if !ing.parts.contains(p) {
+            sess.ingests.insert(iid.clone(), move ing)
+            return problem_resp(409u16, "ingest_incomplete", "Part $p has not finished", req_id)
+        }
+    }
+
+    let .Some(aschema) = ing.arrow_schema.clone() else {
+        sess.ingests.insert(iid.clone(), move ing)
+        return problem_resp(409u16, "ingest_incomplete", "No part schema available", req_id)
+    }
+    let .Some(dschema) = ing.schema.clone() else {
+        sess.ingests.insert(iid.clone(), move ing)
+        return problem_resp(409u16, "ingest_incomplete", "No part schema available", req_id)
+    }
+
+    let all_batches: Vec<RowBatch> = []
+    for p in 0..part_count {
+        if ing.parts.get_view(p) is .Some(pd) {
+            for ci in 0..pd.batches.len() {
+                all_batches.push(pd.batches[ci].clone())
+            }
+        }
+    }
+
+    match (try SqlBackend.ingest(session_context(sess), ing.target, aschema, dschema, all_batches.view_of())) {
+        .Ok(rows) => {
+            ing.state = "committed"
+            ing.rows_ingested = rows
+            for p in 0..part_count {
+                if ing.parts.remove(p) is .Some(pd) {
+                    ing.parts.insert(p, IngestPartData {
+                        part: pd.part
+                        rows_received: pd.rows_received
+                        batches: []
+                        idempotency_key: pd.idempotency_key
+                    })
+                }
+            }
+            sess.ingests.insert(iid.clone(), move ing)
+            let w = std.json.Writer.new()
+            w.object() { mw => mw.field_u64("rows_ingested", rows) }
+            json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [])
+        }
+        .Err(e) => {
+            let prob = error_to_problem(e, req_id)
+            ing.state = "failed"
+            ing.error = .Some(prob.clone())
+            sess.ingests.insert(iid.clone(), move ing)
+            make_problem_response(prob, [])
+        }
+    }
+}
+
+// ============================================================================
+// All 10 Flight SQL Metadata Endpoints (`/chargewire/v1/sessions/{sid}/metadata/*`)
+// ============================================================================
+
+priv fn handle_metadata(
+    sess: SessionState,
+    kind: str,
+    req: HttpRequest,
+    req_id: str,
+) -> HttpResponse needs { SqlBackend } {
+    if kind == "server-info" {
+        let info = SqlBackend.server_info()
+        let w = std.json.Writer.new()
+        w.object() { mw =>
+            mw.field_str("server_name", info.server_name)
+            mw.field_str("server_version", info.server_version)
+            mw.field_str("server_arrow_version", info.server_arrow_version)
+            mw.field_bool("server_read_only", info.server_read_only)
+            mw.field_str("sql_identifier_quote_char", info.sql_identifier_quote_char)
+            mw.field_bool("sql_transactions_supported", info.sql_transactions_supported)
+        }
+        return json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [("Cache-Control", "no-store")])
+    }
+
+    let (codec_name, _) = parse_ipc_compression_header(
+        get_header(req.headers.view_of(), "Chargewire-IPC-Compression") ?? "",
+    )
+    let q = parse_query_params(req.query)
+    let ctx = session_context(sess)
+
+    let arrow_res: Result<Vec<u8>, Error> = if kind == "catalogs" {
+        let cats = SqlBackend.list_catalogs(ctx)
+        try build_catalogs_stream(cats.view_of(), codec_name)
+    } else if kind == "db-schemas" {
+        let cat_filter = q.lookup("catalog")
+        let sch_pat = q.lookup("db_schema_filter_pattern")
+        let rows = SqlBackend.list_db_schemas(ctx, cat_filter, sch_pat)
+        try build_db_schemas_stream(rows.view_of(), codec_name)
+    } else if kind == "table-types" {
+        let types = SqlBackend.list_table_types(ctx)
+        try build_table_types_stream(types.view_of(), codec_name)
+    } else if kind == "tables" {
+        let cat_filter = q.lookup("catalog")
+        let sch_pat = q.lookup("db_schema_filter_pattern")
+        let tbl_pat = q.lookup("table_name_filter_pattern")
+        let types_filter: Option<Vec<str>> = match q.lookup("table_types") {
+            .Some(tt) => if tt.trim().is_empty() {
+                .None
+            } else {
+                let vs: Vec<str> = []
+                for p in tt.split(",") {
+                    let pt = p.trim()
+                    if !pt.is_empty() { vs.push(move pt) }
+                }
+                .Some(move vs)
+            }
+            .None => .None
+        }
+        let include_schema = ascii_lower((q.lookup("include_schema") ?? "false").trim()) == "true"
+        let objs = SqlBackend.list_tables(ctx, cat_filter, sch_pat, tbl_pat, types_filter, include_schema)
+        let rows: Vec<TableMetaRow> = Vec.with_capacity(objs.len())
+        for obj in objs {
+            let schema_bytes: Vec<u8> = if include_schema {
+                match obj.table_schema {
+                    .Some(ts) => (try encode_arrow_schema_message(table_schema_to_flight_arrow_schema(ts))).ok() ?? []
+                    .None => (try encode_arrow_schema_message(arrow.Schema.new([]))).ok() ?? []
+                }
+            } else {
+                []
+            }
+            rows.push(TableMetaRow {
+                catalog_name: obj.catalog_name.clone()
+                db_schema_name: obj.db_schema_name.clone()
+                table_name: obj.table_name.clone()
+                table_type: obj.table_type.clone()
+                table_schema_bytes: move schema_bytes
+            })
+        }
+        try build_tables_stream(rows.view_of(), include_schema, codec_name)
+    } else if kind == "primary-keys" {
+        let rows = SqlBackend.list_primary_keys(
+            ctx,
+            q.lookup("catalog"),
+            q.lookup("db_schema"),
+            q.lookup("table"),
+        )
+        try build_primary_keys_stream(rows.view_of(), codec_name)
+    } else if kind == "imported-keys" {
+        let rows = SqlBackend.list_imported_keys(
+            ctx,
+            q.lookup("catalog"),
+            q.lookup("db_schema"),
+            q.lookup("table"),
+        )
+        try build_keys_stream(rows.view_of(), codec_name)
+    } else if kind == "exported-keys" {
+        let t = (q.lookup("table") ?? "").trim()
+        if t.is_empty() {
+            return problem_resp(400u16, "bad_request", "Query parameter 'table' is required", req_id)
+        }
+        let rows = SqlBackend.list_exported_keys(ctx, q.lookup("catalog"), q.lookup("db_schema"), t)
+        try build_keys_stream(rows.view_of(), codec_name)
+    } else if kind == "cross-reference" {
+        let pt = (q.lookup("pk_table") ?? "").trim()
+        let ft = (q.lookup("fk_table") ?? "").trim()
+        if pt.is_empty() || ft.is_empty() {
+            return problem_resp(400u16, "bad_request", "Query parameters 'pk_table' and 'fk_table' are required", req_id)
+        }
+        let rows = SqlBackend.list_cross_reference(
+            ctx,
+            q.lookup("pk_catalog"),
+            q.lookup("pk_db_schema"),
+            pt,
+            q.lookup("fk_catalog"),
+            q.lookup("fk_db_schema"),
+            ft,
+        )
+        try build_keys_stream(rows.view_of(), codec_name)
+    } else if kind == "type-info" {
+        let dt_filter: Option<i32> = if q.get_view("data_type") is .Some(dv) && !dv.trim().is_empty() {
+            let .Some(parsed_i) = (try std.num.parse_i64(dv.to_owned().trim())).ok() else {
+                return problem_resp(400u16, "bad_request", "Query parameter 'data_type' must be an integer", req_id)
+            }
+            .Some(parsed_i.to_i32())
+        } else {
+            .None
+        }
+        try build_type_info_stream(dt_filter, codec_name)
+    } else {
+        return problem_resp(404u16, "not_found", "Unknown metadata endpoint '$kind'", req_id)
+    }
+
+    match move arrow_res {
+        .Ok(bs) => HttpResponse {
+            status: 200u16
+            headers: [
+                ("Content-Type", MEDIA_ARROW),
+                ("Chargewire-IPC-Compression", codec_name),
+                ("Cache-Control", "no-store"),
+            ]
+            body: move bs
+        }
+        .Err(ae) => problem_resp(500u16, "internal_error", ae.message(), req_id)
+    }
+}
+
+// ============================================================================
+// Main Request Dispatcher (`Server.handle`)
+// ============================================================================
+
+/// Handle a single Chargewire 1.0 HTTP request, delegating SQL operations to `SqlBackend`.
+pub fn Server.handle(
+    mut s: Server,
+    req: HttpRequest,
+) -> HttpResponse needs { SqlBackend, std.sys.Clock, std.sys.Random } {
+    let req_id = new_id("r")
+    let now_ns = std.sys.Clock.now()
+    let method = ascii_upper(req.method.trim())
+
+    // 1. Header block limit (spec §2.5: accept >= 16 KiB, refuse > 64 KiB with 431).
+    if header_block_size(req.headers.view_of()) > MAX_HEADER_BLOCK_BYTES {
+        let resp = problem_resp(431u16, "headers_too_large", "Request header block exceeds maximum size", req_id)
+        return finalize_response(s.config, req, req_id, move resp)
+    }
+
+    // 2. CORS preflight (`OPTIONS`).
+    if method == "OPTIONS" {
+        let hdrs: Vec<(str, str)> = []
+        if !s.config.cors_origin.is_empty() {
+            if get_header(req.headers.view_of(), "Origin") is .Some(origin) && origin == s.config.cors_origin {
+                hdrs.push(("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS"))
+                hdrs.push((
+                    "Access-Control-Allow-Headers",
+                    "Authorization, Content-Type, Accept, Prefer, Idempotency-Key, Chargewire-Statement-Timeout, Chargewire-Retain-Result, Chargewire-Query-Tag, Chargewire-IPC-Compression, Chargewire-Result-Partitions, Chargewire-Result-Order, Chargewire-Result-Locations",
+                ))
+                hdrs.push(("Access-Control-Max-Age", "600"))
+            }
+        }
+        let resp = HttpResponse { status: 204u16, headers: move hdrs, body: [] }
+        return finalize_response(s.config, req, req_id, move resp)
+    }
+
+    let segs = split_path_segments(req.path)
+    if segs.is_empty() || segs[0u64] != "chargewire" {
+        let resp = problem_resp(404u16, "not_found", "Unknown endpoint '${req.path}'", req_id)
+        return finalize_response(s.config, req, req_id, move resp)
+    }
+
+    // Check JSON body size limit for non-Arrow routes (spec §9.5: 413 payload_too_large).
+    let req_ct = ascii_lower(get_header(req.headers.view_of(), "Content-Type") ?? "")
+    let is_arrow_upload_path = (segs.len() == 5u64 && segs[4u64] == "ingest")
+        || (segs.len() == 8u64 && segs[4u64] == "ingests" && segs[6u64] == "parts")
+        || req_ct.starts_with(MEDIA_ARROW)
+    if !is_arrow_upload_path && req.body.len() > s.config.max_json_body_bytes {
+        let resp = problem_resp(413u16, "payload_too_large", "JSON request body exceeds maximum size", req_id)
+        return finalize_response(s.config, req, req_id, move resp)
+    }
+
+    // 3. Unauthenticated endpoints: `/chargewire`, `/chargewire/v1/health`, `/chargewire/v1/openapi.json`, `/chargewire/v1/auth/...`.
+    if segs.len() == 1u64 {
+        let resp = if method == "GET" {
+            handle_discovery(s.config)
+        } else {
+            problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /chargewire", req_id)
+        }
+        return finalize_response(s.config, req, req_id, move resp)
+    }
+
+    if segs[1u64] != "v1" {
+        let resp = problem_resp(404u16, "not_found", "Unknown API version '${segs[1u64]}'", req_id)
+        return finalize_response(s.config, req, req_id, move resp)
+    }
+
+    if segs.len() == 3u64 && segs[2u64] == "health" {
+        let resp = if method == "GET" {
+            handle_health(s.config)
+        } else {
+            problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /chargewire/v1/health", req_id)
+        }
+        return finalize_response(s.config, req, req_id, move resp)
+    }
+
+    if segs.len() == 3u64 && segs[2u64] == "openapi.json" {
+        let resp = if method == "GET" {
+            problem_resp(404u16, "not_found", "OpenAPI capability is not enabled", req_id)
+        } else {
+            problem_resp(405u16, "method_not_allowed", "Method $method not allowed", req_id)
+        }
+        return finalize_response(s.config, req, req_id, move resp)
+    }
+
+    if segs.len() >= 4u64 && segs[2u64] == "auth" {
+        if segs.len() == 4u64 && segs[3u64] == "token" {
+            let resp = if method == "POST" {
+                handle_auth_token(mut s, req, now_ns, req_id)
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /auth/token", req_id)
+            }
+            return finalize_response(s.config, req, req_id, move resp)
+        }
+        if segs.len() >= 5u64 && segs[3u64] == "oauth" && segs[4u64] == "flows" {
+            let resp = if method == "POST" {
+                problem_resp(501u16, "not_implemented", "Browser OAuth sign-in is not implemented", req_id)
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed", req_id)
+            }
+            return finalize_response(s.config, req, req_id, move resp)
+        }
+        let resp = problem_resp(404u16, "not_found", "Unknown auth endpoint '${req.path}'", req_id)
+        return finalize_response(s.config, req, req_id, move resp)
+    }
+
+    // 4. All remaining endpoints live under `/chargewire/v1/sessions...` and require auth.
+    if segs.len() < 3u64 || segs[2u64] != "sessions" {
+        let resp = problem_resp(404u16, "not_found", "Unknown endpoint '${req.path}'", req_id)
+        return finalize_response(s.config, req, req_id, move resp)
+    }
+
+    let principal = match authenticate_request(s, req, now_ns, req_id) {
+        .Ok(p) => move p
+        .Err(err_resp) => return finalize_response(s.config, req, req_id, move err_resp)
+    }
+
+    // `/chargewire/v1/sessions`
+    if segs.len() == 3u64 {
+        let resp = if method == "POST" {
+            handle_create_session(mut s, req, principal, now_ns, req_id)
+        } else {
+            problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /sessions", req_id)
+        }
+        return finalize_response(s.config, req, req_id, move resp)
+    }
+
+    // Session-scoped routes `/chargewire/v1/sessions/{sid}...`
+    let sid = segs[3u64].clone()
+    let sess = match checkout_session(mut s, sid, principal, now_ns, req_id) {
+        .Ok(st) => move st
+        .Err(err_resp) => return finalize_response(s.config, req, req_id, move err_resp)
+    }
+
+    let keep_session = true
+    let resp: HttpResponse = if segs.len() == 4u64 {
+        if method == "GET" {
+            json_response(200u16, encode_session_doc(sess, s.config), [])
+        } else if method == "PATCH" {
+            handle_patch_session(mut sess, req, req_id)
+        } else if method == "DELETE" {
+            keep_session = false
+            SqlBackend.close_session(sess.session_id)
+            no_content_response()
+        } else {
+            problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /sessions/{id}", req_id)
+        }
+    } else if segs.len() == 5u64 {
+        let sub = segs[4u64]
+        if sub == "commit" {
+            if method == "POST" {
+                let commit_err: Option<Error> = if sess.tx_state is .Open {
+                    match (try SqlBackend.commit_tx(session_context(sess))) {
+                        .Ok(_) => .None
+                        .Err(e) => .Some(move e)
+                    }
+                } else if sess.tx_state is .Aborted {
+                    match (try SqlBackend.rollback_tx(session_context(sess))) {
+                        .Ok(_) => .None
+                        .Err(e) => .Some(move e)
+                    }
+                } else {
+                    .None
+                }
+                if commit_err is .Some(ce) {
+                    make_problem_response(error_to_problem(ce, req_id), [])
+                } else if !sess.autocommit {
+                    match (try SqlBackend.begin_tx(session_context(sess))) {
+                        .Ok(_) => {
+                            sess.tx_state = .Open
+                            no_content_response()
+                        }
+                        .Err(be) => {
+                            sess.tx_state = .None
+                            make_problem_response(error_to_problem(be, req_id), [])
+                        }
+                    }
+                } else {
+                    sess.tx_state = .None
+                    no_content_response()
+                }
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /commit", req_id)
+            }
+        } else if sub == "rollback" {
+            if method == "POST" {
+                let rb_err: Option<Error> = if !(sess.tx_state is .None) {
+                    match (try SqlBackend.rollback_tx(session_context(sess))) {
+                        .Ok(_) => .None
+                        .Err(e) => .Some(move e)
+                    }
+                } else {
+                    .None
+                }
+                if rb_err is .Some(re) {
+                    make_problem_response(error_to_problem(re, req_id), [])
+                } else if !sess.autocommit {
+                    match (try SqlBackend.begin_tx(session_context(sess))) {
+                        .Ok(_) => {
+                            sess.tx_state = .Open
+                            no_content_response()
+                        }
+                        .Err(be) => {
+                            sess.tx_state = .None
+                            make_problem_response(error_to_problem(be, req_id), [])
+                        }
+                    }
+                } else {
+                    sess.tx_state = .None
+                    no_content_response()
+                }
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /rollback", req_id)
+            }
+        } else if sub == "cancel" {
+            if method == "POST" {
+                let cancelled: Vec<str> = []
+                let qks = sess.statements.keys_view()
+                let active_qids: Vec<str> = []
+                for i in 0..qks.len() {
+                    if sess.statements.get_view(qks[i]) is .Some(st) {
+                        if st.state == "queued" || st.state == "running" {
+                            active_qids.push(qks[i].clone())
+                        }
+                    }
+                }
+                for qid in active_qids {
+                    if sess.statements.remove(qid) is .Some(st) {
+                        SqlBackend.cancel_statement(sess.session_id, qid)
+                        st.state = "cancelled"
+                        st.finished_at = .Some(now_rfc3339())
+                        st.result_kind = "none"
+                        st.cancel_reason = .Some("client")
+                        st.error = .Some(StoredProblem {
+                            status: 409u16
+                            code: "statement_cancelled"
+                            detail: "Statement cancelled by client"
+                            cancel_reason: .Some("client")
+                            request_id: req_id.clone()
+                        })
+                        cancelled.push(qid.clone())
+                        sess.statements.insert(qid.clone(), move st)
+                    }
+                }
+                let w = std.json.Writer.new()
+                w.object() { mw =>
+                    mw.field_array("cancelled") { aw =>
+                        for c in cancelled { aw.str(c) }
+                    }
+                }
+                json_response(202u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [])
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /cancel", req_id)
+            }
+        } else if sub == "statements" {
+            if method == "POST" {
+                handle_submit_statement(s.config, mut sess, req, now_ns, req_id)
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /statements", req_id)
+            }
+        } else if sub == "prepared" {
+            if method == "POST" {
+                handle_prepare_statement(mut sess, req, req_id)
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /prepared", req_id)
+            }
+        } else if sub == "ingest" {
+            if method == "POST" {
+                handle_single_ingest(mut sess, req, req_id)
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /ingest", req_id)
+            }
+        } else if sub == "ingests" {
+            if method == "POST" {
+                handle_open_ingest(mut sess, req, req_id)
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /ingests", req_id)
+            }
+        } else {
+            problem_resp(404u16, "not_found", "Unknown session endpoint '/$sub'", req_id)
+        }
+    } else if segs.len() == 6u64 {
+        let sub = segs[4u64]
+        let item_id = segs[5u64]
+        if sub == "statements" {
+            if method == "GET" {
+                if sess.statements.remove(item_id) is .Some(st) {
+                    if st.state == "running" && st.timeout_deadline_ns > 0u64 && now_ns >= st.timeout_deadline_ns {
+                        st.state = "cancelled"
+                        st.finished_at = .Some(now_rfc3339())
+                        st.result_kind = "none"
+                        st.cancel_reason = .Some("timeout")
+                        st.error = .Some(StoredProblem {
+                            status: 409u16
+                            code: "statement_timeout"
+                            detail: "Statement exceeded timeout of ${st.timeout_ms}ms"
+                            cancel_reason: .Some("timeout")
+                            request_id: req_id.clone()
+                        })
+                    }
+                    let doc = encode_statement_doc(st)
+                    sess.statements.insert(item_id.clone(), move st)
+                    json_response(200u16, move doc, [])
+                } else {
+                    problem_resp(404u16, "statement_not_found", "Statement '$item_id' not found", req_id)
+                }
+            } else if method == "DELETE" {
+                if sess.statements.remove(item_id).is_some() {
+                    no_content_response()
+                } else {
+                    problem_resp(404u16, "statement_not_found", "Statement '$item_id' not found", req_id)
+                }
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /statements/{id}", req_id)
+            }
+        } else if sub == "prepared" {
+            if method == "DELETE" {
+                if sess.prepared.remove(item_id).is_some() {
+                    no_content_response()
+                } else {
+                    problem_resp(404u16, "prepared_not_found", "Prepared statement '$item_id' not found", req_id)
+                }
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /prepared/{id}", req_id)
+            }
+        } else if sub == "ingests" {
+            if method == "GET" {
+                if sess.ingests.get_view(item_id) is .Some(ing) {
+                    json_response(200u16, encode_ingest_doc(ing.to_owned()), [])
+                } else {
+                    problem_resp(404u16, "ingest_not_found", "Ingest '$item_id' not found", req_id)
+                }
+            } else if method == "DELETE" {
+                if sess.ingests.remove(item_id).is_some() {
+                    no_content_response()
+                } else {
+                    problem_resp(404u16, "ingest_not_found", "Ingest '$item_id' not found", req_id)
+                }
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /ingests/{id}", req_id)
+            }
+        } else if sub == "metadata" {
+            if method == "GET" {
+                handle_metadata(sess, item_id, req, req_id)
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /metadata/$item_id", req_id)
+            }
+        } else {
+            problem_resp(404u16, "not_found", "Unknown endpoint '${req.path}'", req_id)
+        }
+    } else if segs.len() == 7u64 {
+        let sub = segs[4u64]
+        let item_id = segs[5u64]
+        let action = segs[6u64]
+        if sub == "statements" && action == "result" {
+            if method == "GET" {
+                handle_get_result(mut sess, item_id, req, now_ns, req_id)
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /result", req_id)
+            }
+        } else if sub == "statements" && action == "cancel" {
+            if method == "POST" {
+                if sess.statements.remove(item_id) is .Some(st) {
+                    if st.state == "queued" || st.state == "running" {
+                        SqlBackend.cancel_statement(sess.session_id, item_id)
+                        st.state = "cancelled"
+                        st.finished_at = .Some(now_rfc3339())
+                        st.result_kind = "none"
+                        st.cancel_reason = .Some("client")
+                        st.error = .Some(StoredProblem {
+                            status: 409u16
+                            code: "statement_cancelled"
+                            detail: "Statement cancelled by client"
+                            cancel_reason: .Some("client")
+                            request_id: req_id.clone()
+                        })
+                    }
+                    let doc = encode_statement_doc(st)
+                    sess.statements.insert(item_id.clone(), move st)
+                    json_response(202u16, move doc, [])
+                } else {
+                    problem_resp(404u16, "statement_not_found", "Statement '$item_id' not found", req_id)
+                }
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /cancel", req_id)
+            }
+        } else if sub == "prepared" && action == "execute" {
+            if method == "POST" {
+                handle_execute_prepared(s.config, mut sess, item_id, req, now_ns, req_id)
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /execute", req_id)
+            }
+        } else if sub == "ingests" && action == "commit" {
+            if method == "POST" {
+                handle_commit_ingest(mut sess, item_id, req, req_id)
+            } else {
+                problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /commit", req_id)
+            }
+        } else {
+            problem_resp(404u16, "not_found", "Unknown endpoint '${req.path}'", req_id)
+        }
+    } else if segs.len() == 8u64 && segs[4u64] == "ingests" && segs[6u64] == "parts" {
+        if method == "POST" {
+            handle_upload_ingest_part(mut sess, segs[5u64], segs[7u64], req, req_id)
+        } else {
+            problem_resp(405u16, "method_not_allowed", "Method $method not allowed on /parts/{part}", req_id)
+        }
+    } else {
+        problem_resp(404u16, "not_found", "Unknown endpoint '${req.path}'", req_id)
+    }
+
+    if keep_session {
+        s.sessions.insert(sid, move sess)
+    }
+    finalize_response(s.config, req, req_id, move resp)
+}

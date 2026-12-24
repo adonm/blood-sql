@@ -1,0 +1,608 @@
+namespace quack_wire
+
+// ============================================================================
+// DuckDB Quack v3 RPC Protocol Message Framing
+// Pure Blood, zero dependencies, zero `unsafe`, 100% wire-compatible with
+// official DuckDB v2.0.1 (`LOAD quack; ATTACH 'quack:...'`).
+// ============================================================================
+
+/// Wire protocol version agreed during `CONNECTION_REQUEST` / `CONNECTION_RESPONSE`.
+pub const PROTOCOL_VERSION: u64 = 3
+
+/// Default DuckDB server version string advertised in `ConnectionResponse`.
+pub const DEFAULT_DUCKDB_VERSION: str = "v2.0.1"
+
+/// Default platform string advertised in `ConnectionResponse`.
+pub const DEFAULT_PLATFORM: str = "linux_amd64"
+
+/// Default maximum inline rows returned directly in `PrepareResponse` before `FETCH_REQUEST` pagination.
+pub const DEFAULT_INLINE_ROWS: u64 = 24576
+
+/// Upper bound on heartbeat lease timeout in seconds (`INT64_MAX / 1000`).
+pub const MAX_HEARTBEAT_TIMEOUT_SECONDS: u64 = 9_223_372_036_854_775
+
+/// HTTP Content-Type used by official DuckDB Quack clients and servers.
+pub const CONTENT_TYPE: str = "application/vnd.duckdb"
+
+/// HTTP POST path used by official DuckDB Quack clients and servers.
+pub const ENDPOINT_PATH: str = "/quack"
+
+/// All 14 Quack v3 wire message types (+ `Invalid = 0`).
+@derive(Copy, Eq, Hash, Show)
+pub enum MessageType {
+    Invalid
+    ConnectionRequest
+    ConnectionResponse
+    PrepareRequest
+    PrepareResponse
+    FetchRequest
+    FetchResponse
+    SendDataRequest
+    SuccessResponse
+    DisconnectMessage
+    CancelRequest
+    SendDataResponse
+    Acknowledgement
+    HeartbeatRequest
+    ErrorResponse
+}
+
+pub fn MessageType.to_wire(t: MessageType) -> u8 {
+    match t {
+        .Invalid => 0
+        .ConnectionRequest => 1
+        .ConnectionResponse => 2
+        .PrepareRequest => 3
+        .PrepareResponse => 4
+        .FetchRequest => 7
+        .FetchResponse => 8
+        .SendDataRequest => 9
+        .SuccessResponse => 10
+        .DisconnectMessage => 11
+        .CancelRequest => 12
+        .SendDataResponse => 14
+        .Acknowledgement => 15
+        .HeartbeatRequest => 16
+        .ErrorResponse => 100
+    }
+}
+
+pub fn MessageType.from_wire(code: u8) -> MessageType {
+    match code {
+        1u8 => .ConnectionRequest
+        2u8 => .ConnectionResponse
+        3u8 => .PrepareRequest
+        4u8 => .PrepareResponse
+        7u8 => .FetchRequest
+        8u8 => .FetchResponse
+        9u8 => .SendDataRequest
+        10u8 => .SuccessResponse
+        11u8 => .DisconnectMessage
+        12u8 => .CancelRequest
+        14u8 => .SendDataResponse
+        15u8 => .Acknowledgement
+        16u8 => .HeartbeatRequest
+        100u8 => .ErrorResponse
+        _ => .Invalid
+    }
+}
+
+pub fn MessageType.label(t: MessageType) -> str {
+    match t {
+        .Invalid => "INVALID"
+        .ConnectionRequest => "CONNECTION_REQUEST"
+        .ConnectionResponse => "CONNECTION_RESPONSE"
+        .PrepareRequest => "PREPARE_REQUEST"
+        .PrepareResponse => "PREPARE_RESPONSE"
+        .FetchRequest => "FETCH_REQUEST"
+        .FetchResponse => "FETCH_RESPONSE"
+        .SendDataRequest => "SEND_DATA_REQUEST"
+        .SuccessResponse => "SUCCESS_RESPONSE"
+        .DisconnectMessage => "DISCONNECT_MESSAGE"
+        .CancelRequest => "CANCEL_REQUEST"
+        .SendDataResponse => "SEND_DATA_RESPONSE"
+        .Acknowledgement => "ACKNOWLEDGEMENT"
+        .HeartbeatRequest => "HEARTBEAT_REQUEST"
+        .ErrorResponse => "ERROR_RESPONSE"
+    }
+}
+
+/// Wire `MessageHeader`: `1: type`, `2: connection_id` (default ""), `3: client_query_id`.
+@derive(Eq, Show)
+pub struct MessageHeader {
+    pub msg_type: MessageType
+    pub connection_id: str = ""
+    pub client_query_id: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct ConnectionRequest {
+    pub auth_string: str = ""
+    pub client_duckdb_version: str = ""
+    pub client_platform: str = ""
+    pub min_supported_quack_version: u64 = 0
+    pub max_supported_quack_version: u64 = 0
+    pub client_id: str = ""
+    pub heartbeat_timeout_seconds: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ConnectionResponse {
+    pub server_duckdb_version: str = DEFAULT_DUCKDB_VERSION
+    pub server_platform: str = DEFAULT_PLATFORM
+    pub quack_version: u64 = PROTOCOL_VERSION
+    pub heartbeat_timeout_seconds: u64 = 60
+}
+
+@derive(Eq, Show)
+pub struct PrepareRequest {
+    pub sql_query: str = ""
+    pub query_uuid: HugeInt = HugeInt.zero()
+    pub inline_rows: Option<u64> = .None
+}
+
+pub struct PrepareResponse {
+    pub result_types: Vec<LogicalType> = []
+    pub result_names: Vec<str> = []
+    pub needs_more_fetch: bool = false
+    pub results: Vec<RowBatch> = []
+    pub query_uuid: HugeInt = HugeInt.zero()
+}
+
+/// Construct a `PrepareResponse` from a slice of `ColumnSpec` descriptors.
+pub fn PrepareResponse.with_schema(
+    specs: [ColumnSpec],
+    move results: Vec<RowBatch>,
+    query_uuid: HugeInt,
+    needs_more_fetch: bool,
+) -> PrepareResponse {
+    let result_types: Vec<LogicalType> = Vec.with_capacity(specs.len())
+    let result_names: Vec<str> = Vec.with_capacity(specs.len())
+    for i in 0..specs.len() {
+        result_types.push(specs[i].ty.clone())
+        result_names.push(specs[i].name.clone())
+    }
+    PrepareResponse {
+        result_types: move result_types
+        result_names: move result_names
+        needs_more_fetch
+        results: move results
+        query_uuid
+    }
+}
+
+/// Pair `result_names` and `result_types` back into `ColumnSpec` descriptors.
+pub fn PrepareResponse.schema(resp: PrepareResponse) -> Vec<ColumnSpec> {
+    let n = std.num.min(resp.result_names.len(), resp.result_types.len())
+    let out: Vec<ColumnSpec> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(ColumnSpec {
+            name: resp.result_names[i].clone()
+            ty: resp.result_types[i].clone()
+        })
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct FetchRequest {
+    pub query_uuid: HugeInt = HugeInt.zero()
+    pub batch_index: u64 = 0
+    pub ack_index: u64 = 0
+}
+
+pub struct FetchResponse {
+    pub chunk_count: u64 = 0
+    pub total_batches: Option<u64> = .None
+    pub batch_index: Option<u64> = .None
+    pub chunks: Vec<RowBatch> = []
+}
+
+pub struct SendDataRequest {
+    pub stream_id: str = ""
+    pub chunk_count: u64 = 0
+    pub total_batches: Option<u64> = .None
+    pub batch_index: Option<u64> = .None
+    pub chunks: Vec<RowBatch> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct SendDataResponse {
+    pub accept_budget: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct CancelRequest {
+    pub query_uuid: HugeInt = HugeInt.zero()
+}
+
+@derive(Copy, Eq, Show)
+pub struct Acknowledgement {
+    pub query_uuid: HugeInt = HugeInt.zero()
+}
+
+@derive(Eq, Show)
+pub struct ErrorResponse {
+    pub message: str = ""
+    pub exception_type: str = "Invalid Input"
+    pub extra_info: Vec<(str, str)> = []
+    pub must_invalidate: bool = false
+}
+
+/// Decoded payload body for any of the 14 Quack v3 messages.
+pub enum Body {
+    ConnectionRequest(ConnectionRequest)
+    ConnectionResponse(ConnectionResponse)
+    PrepareRequest(PrepareRequest)
+    PrepareResponse(PrepareResponse)
+    FetchRequest(FetchRequest)
+    FetchResponse(FetchResponse)
+    SendDataRequest(SendDataRequest)
+    SuccessResponse
+    DisconnectMessage
+    CancelRequest(CancelRequest)
+    SendDataResponse(SendDataResponse)
+    Acknowledgement(Acknowledgement)
+    HeartbeatRequest
+    ErrorResponse(ErrorResponse)
+}
+
+/// Complete Quack v3 wire message (`MessageHeader` + body + optional trailing chunk blob).
+pub struct Envelope {
+    pub header: MessageHeader
+    pub body: Body
+}
+
+pub fn Envelope.encode(env: Envelope) -> Vec<u8> {
+    encode_envelope(env)
+}
+
+pub fn Envelope.decode(bytes: [u8]) -> Envelope fails { Error } {
+    decode_envelope(bytes)?
+}
+
+// ============================================================================
+// Wire Serialization & Deserialization for All 14 Quack v3 Messages
+// ============================================================================
+
+pub fn write_message_header(mut w: BinaryWriter, hdr: MessageHeader) {
+    w.prop_u8(1, hdr.msg_type.to_wire())
+    w.prop_str_default(2, hdr.connection_id)
+    w.prop_optional_idx(3, hdr.client_query_id)
+    w.end_object()
+}
+
+pub fn read_message_header(mut r: BinaryReader) -> MessageHeader fails { Error } {
+    r.expect_field(1)?
+    let raw_type = r.read_uleb128()?.to_u8()
+    let conn_id = if r.try_field(2)? { r.read_str()? } else { "" }
+    r.expect_field(3)?
+    let client_qid = r.read_optional_idx()?
+    r.end_object()?
+    MessageHeader {
+        msg_type: MessageType.from_wire(raw_type)
+        connection_id: move conn_id
+        client_query_id: client_qid
+    }
+}
+
+/// Encode an `Envelope` into exact DuckDB v2.0.1 Quack v3 wire bytes.
+pub fn encode_envelope(env: Envelope) -> Vec<u8> {
+    let w = BinaryWriter.with_capacity(256)
+    write_message_header(mut w, env.header)
+    match env.body {
+        .ConnectionRequest(m) => {
+            w.prop_str_default(1, m.auth_string)
+            w.prop_str_default(2, m.client_duckdb_version)
+            w.prop_str_default(3, m.client_platform)
+            w.prop_u64_default(4, m.min_supported_quack_version, 0)
+            w.prop_u64_default(5, m.max_supported_quack_version, 0)
+            w.prop_str_default(6, m.client_id)
+            w.prop_u64_default(7, m.heartbeat_timeout_seconds, 0)
+            w.end_object()
+        }
+        .ConnectionResponse(m) => {
+            w.prop_str_default(1, m.server_duckdb_version)
+            w.prop_str_default(2, m.server_platform)
+            w.prop_u64_default(3, m.quack_version, 0)
+            w.prop_u64_default(4, m.heartbeat_timeout_seconds, 0)
+            w.end_object()
+        }
+        .PrepareRequest(m) => {
+            w.prop_str_default(1, m.sql_query)
+            w.prop_hugeint(2, m.query_uuid)
+            w.prop_optional_idx_default(3, m.inline_rows)
+            w.end_object()
+        }
+        .PrepareResponse(m) => {
+            if !m.result_types.is_empty() {
+                w.write_field_id(1)
+                w.write_uleb128(m.result_types.len())
+                for i in 0..m.result_types.len() {
+                    w.write_logical_type(m.result_types[i])
+                }
+            }
+            if !m.result_names.is_empty() {
+                w.write_field_id(2)
+                w.write_uleb128(m.result_names.len())
+                for i in 0..m.result_names.len() {
+                    w.write_str(m.result_names[i])
+                }
+            }
+            w.prop_bool_if_true(3, m.needs_more_fetch)
+            if !m.results.is_empty() {
+                w.write_field_id(4)
+                w.write_uleb128(m.results.len())
+                for i in 0..m.results.len() {
+                    w.write_row_batch_wrapper(m.results[i])
+                }
+            }
+            w.prop_hugeint(5, m.query_uuid)
+            w.end_object()
+        }
+        .FetchRequest(m) => {
+            w.prop_hugeint(1, m.query_uuid)
+            w.prop_u64_default(2, m.batch_index, 0)
+            w.prop_u64_default(3, m.ack_index, 0)
+            w.end_object()
+        }
+        .FetchResponse(m) => {
+            let cnt = if !m.chunks.is_empty() { m.chunks.len() } else { m.chunk_count }
+            w.prop_u64_default(1, cnt, 0)
+            w.prop_optional_idx_default(2, m.total_batches)
+            w.prop_optional_idx_default(3, m.batch_index)
+            w.end_object()
+            // Raw chunk blob immediately follows the FetchResponse object terminator.
+            for i in 0..m.chunks.len() {
+                w.write_row_batch(m.chunks[i])
+            }
+        }
+        .SendDataRequest(m) => {
+            let cnt = if !m.chunks.is_empty() { m.chunks.len() } else { m.chunk_count }
+            w.prop_str_default(1, m.stream_id)
+            w.prop_u64_default(2, cnt, 0)
+            w.prop_optional_idx_default(3, m.total_batches)
+            w.prop_optional_idx_default(4, m.batch_index)
+            w.end_object()
+            // Raw chunk blob immediately follows the SendDataRequest object terminator.
+            for i in 0..m.chunks.len() {
+                w.write_row_batch(m.chunks[i])
+            }
+        }
+        .SuccessResponse | .DisconnectMessage | .HeartbeatRequest => {
+            w.end_object()
+        }
+        .CancelRequest(m) => {
+            w.prop_hugeint(1, m.query_uuid)
+            w.end_object()
+        }
+        .SendDataResponse(m) => {
+            w.prop_optional_idx(1, m.accept_budget)
+            w.end_object()
+        }
+        .Acknowledgement(m) => {
+            w.prop_hugeint_default(1, m.query_uuid, HugeInt.zero())
+            w.end_object()
+        }
+        .ErrorResponse(m) => {
+            w.prop_str_default(1, m.message)
+            w.prop_str_default(2, m.exception_type)
+            w.prop_str_map_default(3, m.extra_info.view_of())
+            w.prop_bool_if_true(4, m.must_invalidate)
+            w.end_object()
+        }
+    }
+    BinaryWriter.into_vec(move w)
+}
+
+/// Decode raw Quack v3 wire bytes into an `Envelope` (including any trailing chunk blob).
+pub fn decode_envelope(bytes: [u8]) -> Envelope fails { Error } {
+    let r = BinaryReader.from_bytes(bytes)
+    let hdr = read_message_header(mut r)?
+    let body = decode_body(mut r, hdr.msg_type)?
+    Envelope { header: move hdr, body: move body }
+}
+
+priv fn decode_body(mut r: BinaryReader, msg_type: MessageType) -> Body fails { Error } {
+    match msg_type {
+        .ConnectionRequest => {
+            let auth_string = if r.try_field(1)? { r.read_str()? } else { "" }
+            let client_ver = if r.try_field(2)? { r.read_str()? } else { "" }
+            let client_plat = if r.try_field(3)? { r.read_str()? } else { "" }
+            let min_ver = if r.try_field(4)? { r.read_uleb128()? } else { 0 }
+            let max_ver = if r.try_field(5)? { r.read_uleb128()? } else { 0 }
+            let client_id = if r.try_field(6)? { r.read_str()? } else { "" }
+            let hb_sec = if r.try_field(7)? { r.read_uleb128()? } else { 0 }
+            r.end_object()?
+            .ConnectionRequest(ConnectionRequest {
+                auth_string: move auth_string
+                client_duckdb_version: move client_ver
+                client_platform: move client_plat
+                min_supported_quack_version: min_ver
+                max_supported_quack_version: max_ver
+                client_id: move client_id
+                heartbeat_timeout_seconds: hb_sec
+            })
+        }
+        .ConnectionResponse => {
+            let srv_ver = if r.try_field(1)? { r.read_str()? } else { "" }
+            let srv_plat = if r.try_field(2)? { r.read_str()? } else { "" }
+            let qver = if r.try_field(3)? { r.read_uleb128()? } else { 0 }
+            let hb_sec = if r.try_field(4)? { r.read_uleb128()? } else { 0 }
+            r.end_object()?
+            .ConnectionResponse(ConnectionResponse {
+                server_duckdb_version: move srv_ver
+                server_platform: move srv_plat
+                quack_version: qver
+                heartbeat_timeout_seconds: hb_sec
+            })
+        }
+        .PrepareRequest => {
+            let sql_query = if r.try_field(1)? { r.read_str()? } else { "" }
+            r.expect_field(2)?
+            let query_uuid = r.read_hugeint()?
+            let inline_rows: Option<u64> = if r.try_field(3)? { r.read_optional_idx()? } else { .None }
+            r.end_object()?
+            .PrepareRequest(PrepareRequest {
+                sql_query: move sql_query
+                query_uuid
+                inline_rows
+            })
+        }
+        .PrepareResponse => {
+            let result_types: Vec<LogicalType> = []
+            if r.try_field(1)? {
+                let n = r.read_uleb128()?
+                if n > 65536 {
+                    fail .Overflow { message: "PrepareResponse result_types count $n exceeds limit" }
+                }
+                for _i in 0..n {
+                    result_types.push(r.read_logical_type()?)
+                }
+            }
+            let result_names: Vec<str> = []
+            if r.try_field(2)? {
+                let n = r.read_uleb128()?
+                if n > 65536 {
+                    fail .Overflow { message: "PrepareResponse result_names count $n exceeds limit" }
+                }
+                for _i in 0..n {
+                    result_names.push(r.read_str()?)
+                }
+            }
+            let needs_more_fetch = if r.try_field(3)? { r.read_bool()? } else { false }
+            let results: Vec<RowBatch> = []
+            if r.try_field(4)? {
+                let n = r.read_uleb128()?
+                if n > 100_000 {
+                    fail .Overflow { message: "PrepareResponse results count $n exceeds limit" }
+                }
+                for _i in 0..n {
+                    if r.read_row_batch_wrapper()? is .Some(batch) {
+                        results.push(move batch)
+                    }
+                }
+            }
+            r.expect_field(5)?
+            let query_uuid = r.read_hugeint()?
+            r.end_object()?
+            .PrepareResponse(PrepareResponse {
+                result_types: move result_types
+                result_names: move result_names
+                needs_more_fetch
+                results: move results
+                query_uuid
+            })
+        }
+        .FetchRequest => {
+            r.expect_field(1)?
+            let query_uuid = r.read_hugeint()?
+            let batch_index = if r.try_field(2)? { r.read_uleb128()? } else { 0 }
+            let ack_index = if r.try_field(3)? { r.read_uleb128()? } else { 0 }
+            r.end_object()?
+            .FetchRequest(FetchRequest { query_uuid, batch_index, ack_index })
+        }
+        .FetchResponse => {
+            let chunk_count = if r.try_field(1)? { r.read_uleb128()? } else { 0 }
+            let total_batches: Option<u64> = if r.try_field(2)? { r.read_optional_idx()? } else { .None }
+            let batch_index: Option<u64> = if r.try_field(3)? { r.read_optional_idx()? } else { .None }
+            r.end_object()?
+            if chunk_count > 100_000 {
+                fail .Overflow { message: "FetchResponse chunk_count $chunk_count exceeds limit" }
+            }
+            let chunks: Vec<RowBatch> = Vec.with_capacity(std.num.min(chunk_count, 1024))
+            for _i in 0..chunk_count {
+                chunks.push(r.read_row_batch()?)
+            }
+            .FetchResponse(FetchResponse {
+                chunk_count
+                total_batches
+                batch_index
+                chunks: move chunks
+            })
+        }
+        .SendDataRequest => {
+            let stream_id = if r.try_field(1)? { r.read_str()? } else { "" }
+            let chunk_count = if r.try_field(2)? { r.read_uleb128()? } else { 0 }
+            let total_batches: Option<u64> = if r.try_field(3)? { r.read_optional_idx()? } else { .None }
+            let batch_index: Option<u64> = if r.try_field(4)? { r.read_optional_idx()? } else { .None }
+            r.end_object()?
+            if chunk_count > 100_000 {
+                fail .Overflow { message: "SendDataRequest chunk_count $chunk_count exceeds limit" }
+            }
+            let chunks: Vec<RowBatch> = Vec.with_capacity(std.num.min(chunk_count, 1024))
+            for _i in 0..chunk_count {
+                chunks.push(r.read_row_batch()?)
+            }
+            .SendDataRequest(SendDataRequest {
+                stream_id: move stream_id
+                chunk_count
+                total_batches
+                batch_index
+                chunks: move chunks
+            })
+        }
+        .SuccessResponse => {
+            r.end_object()?
+            .SuccessResponse
+        }
+        .DisconnectMessage => {
+            r.end_object()?
+            .DisconnectMessage
+        }
+        .CancelRequest => {
+            r.expect_field(1)?
+            let query_uuid = r.read_hugeint()?
+            r.end_object()?
+            .CancelRequest(CancelRequest { query_uuid })
+        }
+        .SendDataResponse => {
+            r.expect_field(1)?
+            let accept_budget = r.read_optional_idx()?
+            r.end_object()?
+            .SendDataResponse(SendDataResponse { accept_budget })
+        }
+        .Acknowledgement => {
+            let query_uuid = if r.try_field(1)? { r.read_hugeint()? } else { HugeInt.zero() }
+            r.end_object()?
+            .Acknowledgement(Acknowledgement { query_uuid })
+        }
+        .HeartbeatRequest => {
+            r.end_object()?
+            .HeartbeatRequest
+        }
+        .ErrorResponse => {
+            let message = if r.try_field(1)? { r.read_str()? } else { "" }
+            let exception_type = if r.try_field(2)? { r.read_str()? } else { "" }
+            let extra_info = if r.try_field(3)? { r.read_str_map()? } else { [] }
+            let must_invalidate = if r.try_field(4)? { r.read_bool()? } else { false }
+            r.end_object()?
+            .ErrorResponse(ErrorResponse {
+                message: move message
+                exception_type: move exception_type
+                extra_info: move extra_info
+                must_invalidate
+            })
+        }
+        .Invalid => fail .InvalidValue { message: "invalid Quack message type 0" }
+    }
+}
+
+/// Encode a wire `ErrorResponse` envelope directly.
+pub fn encode_error_response(message: str, exception_type: str) -> Vec<u8> {
+    encode_envelope(Envelope {
+        header: MessageHeader { msg_type: .ErrorResponse }
+        body: .ErrorResponse(ErrorResponse {
+            message: message.clone()
+            exception_type: exception_type.clone()
+        })
+    })
+}
+
+/// Encode a wire `SuccessResponse` envelope directly.
+pub fn encode_success_response() -> Vec<u8> {
+    encode_envelope(Envelope {
+        header: MessageHeader { msg_type: .SuccessResponse }
+        body: .SuccessResponse
+    })
+}

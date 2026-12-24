@@ -1,0 +1,1412 @@
+namespace quack_wire
+
+// ============================================================================
+// Unit Tests, DuckDB v2.0.1 Exact Wire Vectors & Property-Based Test Suite
+// ============================================================================
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn draw_u64(mut t: std.Tape) -> u64 {
+    match t.pick(12) {
+        0 => 0
+        1 => 1
+        2 => 127
+        3 => 128
+        4 => 16383
+        5 => 16384
+        6 => 2097151
+        7 => 2097152
+        8 => std.u64.MAX - 1
+        9 => std.u64.MAX
+        _ => t.draw<u64>()
+    }
+}
+
+priv fn draw_i64(mut t: std.Tape) -> i64 {
+    match t.pick(14) {
+        0 => 0
+        1 => 1
+        2 => -1
+        3 => 63
+        4 => 64
+        5 => -64
+        6 => -65
+        7 => 127
+        8 => 128
+        9 => -128
+        10 => -129
+        11 => std.i64.MIN
+        12 => std.i64.MAX
+        _ => t.draw<i64>()
+    }
+}
+
+priv fn draw_f64(mut t: std.Tape) -> f64 {
+    match t.pick(11) {
+        0 => 0.0
+        1 => -0.0
+        2 => 1.0
+        3 => -1.0
+        4 => std.f64.NAN
+        5 => std.f64.INFINITY
+        6 => -std.f64.INFINITY
+        7 => std.f64.MIN_POSITIVE
+        8 => std.f64.from_bits(t.draw<u64>())
+        _ => t.int_span(-10_000_000, 10_000_000).to_f64() / 100.0
+    }
+}
+
+priv fn draw_logical_type(mut t: std.Tape, depth: u32) -> LogicalType {
+    if depth >= 2 {
+        return match t.pick(8) {
+            0 => LogicalType.primitive(TYPE_ID_BOOLEAN)
+            1 => LogicalType.primitive(TYPE_ID_INTEGER)
+            2 => LogicalType.primitive(TYPE_ID_BIGINT)
+            3 => LogicalType.primitive(TYPE_ID_DOUBLE)
+            4 => LogicalType.primitive(TYPE_ID_VARCHAR)
+            5 => LogicalType.primitive(TYPE_ID_BLOB)
+            6 => LogicalType.primitive(TYPE_ID_DATE)
+            _ => LogicalType.primitive(TYPE_ID_TIMESTAMP)
+        }
+    }
+    match t.pick(6) {
+        0 => draw_logical_type(mut t, 2)
+        1 => {
+            let w = t.uint_span(1, 38).to_u8()
+            let sc = t.uint_span(0, w.to_u64()).to_u8()
+            LogicalType.decimal(w, sc)
+        }
+        2 => LogicalType.list(draw_logical_type(mut t, depth + 1))
+        3 => LogicalType.map_ty(draw_logical_type(mut t, depth + 1), draw_logical_type(mut t, depth + 1))
+        4 => LogicalType.array_ty(draw_logical_type(mut t, depth + 1), t.uint_span(1, 8).to_u32())
+        _ => {
+            let nf = t.uint_span(1, 3)
+            let fields: Vec<StructField> = Vec.with_capacity(nf)
+            for i in 0..nf {
+                fields.push(StructField {
+                    name: "f$i"
+                    ty: draw_logical_type(mut t, depth + 1)
+                })
+            }
+            LogicalType.struct_ty(move fields)
+        }
+    }
+}
+
+priv fn draw_varchar(mut t: std.Tape) -> str {
+    // Exercise DuckDB V2_0_0 inline (<=12B) and out-of-line (>12B) string storage, UTF-8, escapes
+    match t.pick(7) {
+        0 => ""
+        1 => "short_12_byt"
+        2 => "thirteen_byte"
+        3 => "longer_varchar_payload_with_quotes_\"_and_utf8_🦆_日本語"
+        4 => t.ascii(12)
+        5 => t.ascii(36)
+        _ => t.utf8(28)
+    }
+}
+
+priv fn draw_rows_multi_word(mut t: std.Tape) -> u64 {
+    // Span 1..=200 rows with emphasis on 64-bit validity bitmap word boundaries
+    match t.pick(12) {
+        0 => 1
+        1 => 63
+        2 => 64
+        3 => 65
+        4 => 127
+        5 => 128
+        6 => 129
+        7 => 192
+        8 => 200
+        _ => t.uint_span(1, 200)
+    }
+}
+
+priv fn draw_col_vec(mut t: std.Tape, ty: ColumnType, rows: u64) -> ColumnVector {
+    let col = ColumnVector.with_capacity(ty, rows)
+    // 0: all valid, 1: all null, 2: boundary-row nulls, 3..5: random mixed nulls
+    let null_mode = t.pick(6)
+    for r in 0..rows {
+        let is_null = match null_mode {
+            0 => false
+            1 => true
+            2 => r == 0 || r == 63 || r == 64 || r == 127 || r == 128 || r + 1 == rows
+            _ => t.pick(4) == 0
+        }
+        if is_null {
+            col.push_null()
+        } else {
+            match ty {
+                .Null => col.push_null()
+                .Bool => col.push_bool(t.bool())
+                .Int64 => col.push_i64(draw_i64(mut t))
+                .Float64 => col.push_f64(draw_f64(mut t))
+                .Varchar => col.push_str(draw_varchar(mut t))
+                .Blob => col.push_blob(t.bytes(24))
+                .Date => col.push_value(.Date(t.int_span(-365_000, 365_000)))
+                .Timestamp => col.push_value(.Timestamp(draw_i64(mut t)))
+            }
+        }
+    }
+    col
+}
+
+priv fn draw_small_batch(mut t: std.Tape) -> RowBatch {
+    let rows = t.uint_span(1, 10)
+    let ncols = t.uint_span(1, 4)
+    let cols: Vec<Column> = Vec.with_capacity(ncols)
+    for ci in 0..ncols {
+        if ci == 0 && t.pick(5) == 0 {
+            let lrows: Vec<Vec<str>> = Vec.with_capacity(rows)
+            for _r in 0..rows {
+                let n = t.uint_span(0, 3)
+                let items: Vec<str> = Vec.with_capacity(n)
+                for _k in 0..n {
+                    items.push(draw_varchar(mut t))
+                }
+                lrows.push(move items)
+            }
+            cols.push(.ListVarchar(move lrows))
+        } else {
+            let ty: ColumnType = match t.pick(7) {
+                0 => .Bool
+                1 => .Int64
+                2 => .Float64
+                3 => .Varchar
+                4 => .Blob
+                5 => .Date
+                _ => .Timestamp
+            }
+            cols.push(.Flat(draw_col_vec(mut t, ty, rows)))
+        }
+    }
+    RowBatch.from_columns(move cols)
+}
+
+priv fn draw_opt_idx(mut t: std.Tape) -> Option<u64> {
+    if t.bool() {
+        .None
+    } else {
+        let v = draw_u64(mut t)
+        if v == INVALID_INDEX { .Some(v - 1) } else { .Some(v) }
+    }
+}
+
+priv fn draw_hugeint(mut t: std.Tape) -> HugeInt {
+    HugeInt { upper: draw_i64(mut t), lower: draw_u64(mut t) }
+}
+
+priv fn batches_eq(a: [RowBatch], b: [RowBatch]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !a[i].equals(b[i]) { return false }
+    }
+    true
+}
+
+priv fn envelope_eq(a: Envelope, b: Envelope) -> bool {
+    if a.header != b.header { return false }
+    match a.body {
+        .ConnectionRequest(x) => if b.body is .ConnectionRequest(y) { x == y } else { false }
+        .ConnectionResponse(x) => if b.body is .ConnectionResponse(y) { x == y } else { false }
+        .PrepareRequest(x) => if b.body is .PrepareRequest(y) { x == y } else { false }
+        .PrepareResponse(x) => if b.body is .PrepareResponse(y) {
+            x.result_types == y.result_types
+                && x.result_names == y.result_names
+                && x.needs_more_fetch == y.needs_more_fetch
+                && x.query_uuid == y.query_uuid
+                && batches_eq(x.results.view_of(), y.results.view_of())
+        } else {
+            false
+        }
+        .FetchRequest(x) => if b.body is .FetchRequest(y) { x == y } else { false }
+        .FetchResponse(x) => if b.body is .FetchResponse(y) {
+            let exp_cnt = if !x.chunks.is_empty() { x.chunks.len() } else { x.chunk_count }
+            exp_cnt == y.chunk_count
+                && x.total_batches == y.total_batches
+                && x.batch_index == y.batch_index
+                && batches_eq(x.chunks.view_of(), y.chunks.view_of())
+        } else {
+            false
+        }
+        .SendDataRequest(x) => if b.body is .SendDataRequest(y) {
+            let exp_cnt = if !x.chunks.is_empty() { x.chunks.len() } else { x.chunk_count }
+            x.stream_id == y.stream_id
+                && exp_cnt == y.chunk_count
+                && x.total_batches == y.total_batches
+                && x.batch_index == y.batch_index
+                && batches_eq(x.chunks.view_of(), y.chunks.view_of())
+        } else {
+            false
+        }
+        .SuccessResponse => b.body is .SuccessResponse
+        .DisconnectMessage => b.body is .DisconnectMessage
+        .CancelRequest(x) => if b.body is .CancelRequest(y) { x == y } else { false }
+        .SendDataResponse(x) => if b.body is .SendDataResponse(y) { x == y } else { false }
+        .Acknowledgement(x) => if b.body is .Acknowledgement(y) { x == y } else { false }
+        .HeartbeatRequest => b.body is .HeartbeatRequest
+        .ErrorResponse(x) => if b.body is .ErrorResponse(y) { x == y } else { false }
+    }
+}
+
+// ============================================================================
+// 1. Exact Wire-Byte Codec Tests (Verified Against Official DuckDB v2.0.1)
+// ============================================================================
+
+test "uleb128 sleb128 floats and hugeint exact wire bytes" {
+    let w = BinaryWriter.new()
+    w.write_uleb128(0)
+    w.write_uleb128(127)
+    w.write_uleb128(128)
+    w.write_uleb128(300)
+    w.write_uleb128(2048)
+    w.write_optional_idx(.None)
+    let expected_u: Vec<u8> = [
+        0x00,
+        0x7F,
+        0x80, 0x01,
+        0xAC, 0x02,
+        0x80, 0x10,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+    ]
+    assert w.len() == expected_u.len()
+    assert bytes_eq(w.as_bytes(), expected_u.view_of())
+
+    let r = BinaryReader.from_bytes(w.as_bytes())
+    assert r.read_uleb128()? == 0
+    assert r.read_uleb128()? == 127
+    assert r.read_uleb128()? == 128
+    assert r.read_uleb128()? == 300
+    assert r.read_uleb128()? == 2048
+    assert r.read_optional_idx()? is .None
+    assert r.remaining() == 0
+
+    // SLEB128 exact wire bytes matching captured DuckDB v2.0.1 SEQUENCE vectors:
+    // 0 -> 00, -1 -> 7f, -5 -> 7b, -2053 -> fb 6f, -10000 -> f0 b1 7f, 8192 -> 80 c0 00
+    let ws = BinaryWriter.new()
+    ws.write_sleb128(0)
+    ws.write_sleb128(-1)
+    ws.write_sleb128(-5)
+    ws.write_sleb128(-2053)
+    ws.write_sleb128(-10000)
+    ws.write_sleb128(8192)
+    ws.write_sleb128(std.i64.MIN)
+    ws.write_sleb128(std.i64.MAX)
+    let expected_prefix: Vec<u8> = [
+        0x00,
+        0x7F,
+        0x7B,
+        0xFB, 0x6F,
+        0xF0, 0xB1, 0x7F,
+        0x80, 0xC0, 0x00,
+    ]
+    assert bytes_eq(ws.as_bytes()[0..expected_prefix.len()], expected_prefix.view_of())
+
+    let rs = BinaryReader.from_vec(BinaryWriter.into_vec(move ws))
+    assert rs.read_sleb128()? == 0
+    assert rs.read_sleb128()? == -1
+    assert rs.read_sleb128()? == -5
+    assert rs.read_sleb128()? == -2053
+    assert rs.read_sleb128()? == -10000
+    assert rs.read_sleb128()? == 8192
+    assert rs.read_sleb128()? == std.i64.MIN
+    assert rs.read_sleb128()? == std.i64.MAX
+    assert rs.remaining() == 0
+
+    // f32/f64 and HugeInt exact roundtrip + hex key
+    let wh = BinaryWriter.new()
+    let h0 = HugeInt.zero()
+    let h1 = HugeInt { upper: -42, lower: 0xDEAD_BEEF_CAFE_BABEu64 }
+    let h2 = HugeInt { upper: 0x7FFF_FFFF_0000_0001i64, lower: 1 }
+    assert h0.is_zero()
+    assert !h1.is_zero()
+    assert h0.to_hex_key() == "00000000000000000000000000000000"
+    assert h2.to_hex_key() == "7FFFFFFF000000010000000000000001"
+    wh.write_hugeint(h0)
+    wh.write_hugeint(h1)
+    wh.write_hugeint(h2)
+    wh.write_f32_le(1.5f32)
+    wh.write_f64_le(-3.25)
+    assert wh.as_bytes()[0] == 0x00 && wh.as_bytes()[1] == 0x00
+    let rh = BinaryReader.from_bytes(wh.as_bytes())
+    assert rh.read_hugeint()? == h0
+    assert rh.read_hugeint()? == h1
+    assert rh.read_hugeint()? == h2
+    assert rh.read_f32_le()? == 1.5f32
+    assert rh.read_f64_le()? == -3.25
+    assert rh.remaining() == 0
+
+    // Varint overflow checks (10th byte overflow and 11-byte sequence)
+    let ov_u = BinaryReader.from_bytes([0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02])
+    assert (try ov_u.read_uleb128()) is .Err(.Overflow { .. })
+    let ov_s = BinaryReader.from_bytes([0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02])
+    assert (try ov_s.read_sleb128()) is .Err(.Overflow { .. })
+}
+
+test "logical type exact wire bytes match duckdb v2.0.1" {
+    // INTEGER: 64 00 0D FF FF
+    let w_int = BinaryWriter.new()
+    w_int.write_logical_type(LogicalType.primitive(TYPE_ID_INTEGER))
+    assert bytes_eq(w_int.as_bytes(), [0x64, 0x00, 0x0D, 0xFF, 0xFF])
+    let r_int = BinaryReader.from_bytes(w_int.as_bytes())
+    assert r_int.read_logical_type()? == LogicalType.primitive(TYPE_ID_INTEGER)
+
+    // DECIMAL(10, 2): 64 00 15 65 00 01 64 00 02 C8 00 0A C9 00 02 FF FF FF FF
+    let w_dec = BinaryWriter.new()
+    let t_dec = LogicalType.decimal(10, 2)
+    w_dec.write_logical_type(t_dec)
+    let exp_dec: Vec<u8> = [
+        0x64, 0x00, 0x15, 0x65, 0x00, 0x01, 0x64, 0x00, 0x02,
+        0xC8, 0x00, 0x0A, 0xC9, 0x00, 0x02, 0xFF, 0xFF, 0xFF, 0xFF,
+    ]
+    assert bytes_eq(w_dec.as_bytes(), exp_dec.view_of())
+    let r_dec = BinaryReader.from_bytes(w_dec.as_bytes())
+    assert r_dec.read_logical_type()? == t_dec
+
+    // LIST(VARCHAR): 64 00 65 65 00 01 64 00 04 C8 00 64 00 19 FF FF FF FF FF FF
+    let w_list = BinaryWriter.new()
+    let t_list = LogicalType.list(LogicalType.primitive(TYPE_ID_VARCHAR))
+    w_list.write_logical_type(t_list)
+    let exp_list: Vec<u8> = [
+        0x64, 0x00, 0x65, 0x65, 0x00, 0x01, 0x64, 0x00, 0x04,
+        0xC8, 0x00, 0x64, 0x00, 0x19, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    ]
+    assert bytes_eq(w_list.as_bytes(), exp_list.view_of())
+    let r_list = BinaryReader.from_bytes(w_list.as_bytes())
+    assert r_list.read_logical_type()? == t_list
+
+    // STRUCT(u INTEGER, v VARCHAR)
+    let w_st = BinaryWriter.new()
+    let t_st = LogicalType.struct_ty([
+        StructField { name: "u", ty: LogicalType.primitive(TYPE_ID_INTEGER) },
+        StructField { name: "v", ty: LogicalType.primitive(TYPE_ID_VARCHAR) },
+    ])
+    w_st.write_logical_type(t_st)
+    let exp_st: Vec<u8> = [
+        0x64, 0x00, 0x64, 0x65, 0x00, 0x01, 0x64, 0x00, 0x05,
+        0xC8, 0x00, 0x02,
+        0x00, 0x00, 0x01, 0x75, 0x01, 0x00, 0x64, 0x00, 0x0D, 0xFF, 0xFF, 0xFF, 0xFF,
+        0x00, 0x00, 0x01, 0x76, 0x01, 0x00, 0x64, 0x00, 0x19, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF,
+    ]
+    assert bytes_eq(w_st.as_bytes(), exp_st.view_of())
+    let r_st = BinaryReader.from_bytes(w_st.as_bytes())
+    assert r_st.read_logical_type()? == t_st
+
+    // MAP, ARRAY, STRING collation, GENERIC alias, ENUM, GEO, ANY, TEMPLATE
+    let w_extra = BinaryWriter.new()
+    let t_map = LogicalType.map_ty(LogicalType.primitive(TYPE_ID_VARCHAR), LogicalType.primitive(TYPE_ID_INTEGER))
+    let t_arr = LogicalType.array_ty(LogicalType.primitive(TYPE_ID_VARCHAR), 2)
+    let t_coll = LogicalType { id: TYPE_ID_VARCHAR, alias: "my_text", collation: "NOCASE" }
+    let t_alias = LogicalType { id: TYPE_ID_BIGINT, alias: "user_id" }
+    w_extra.write_logical_type(t_map)
+    w_extra.write_logical_type(t_arr)
+    w_extra.write_logical_type(t_coll)
+    w_extra.write_logical_type(t_alias)
+
+    // Hand-encode ENUM(["red", "blue"]) + GEO(CRS="EPSG:4326")
+    w_extra.prop_u8(100, TYPE_ID_ENUM)
+    w_extra.prop_bool(101, true)
+    w_extra.prop_u8(100, TYPE_INFO_ENUM)
+    w_extra.prop_u64(200, 2)
+    w_extra.write_field_id(201)
+    w_extra.write_column_vector(ColumnVector.from_str(["red", "blue"]))
+    w_extra.end_object()
+    w_extra.end_object()
+
+    w_extra.prop_u8(100, TYPE_ID_GEOMETRY)
+    w_extra.prop_bool(101, true)
+    w_extra.prop_u8(100, TYPE_INFO_GEO)
+    w_extra.write_field_id(200)
+    w_extra.prop_str(100, "EPSG:4326")
+    w_extra.end_object()
+    w_extra.end_object()
+    w_extra.end_object()
+
+    let r_extra = BinaryReader.from_bytes(w_extra.as_bytes())
+    assert r_extra.read_logical_type()? == t_map
+    assert r_extra.read_logical_type()? == t_arr
+    assert r_extra.read_logical_type()? == t_coll
+    assert r_extra.read_logical_type()? == t_alias
+    let d_enum = r_extra.read_logical_type()?
+    assert d_enum.id == TYPE_ID_ENUM && d_enum.enum_values == ["red", "blue"]
+    let d_geo = r_extra.read_logical_type()?
+    assert d_geo.id == TYPE_ID_GEOMETRY
+    assert r_extra.remaining() == 0
+}
+
+test "row batch wrapper v2_0_0 varchar and validity masks exact wire bytes" {
+    // SuccessResponse exact 19 bytes matching DuckDB v2.0.1 Capture 2:
+    // 01 00 0a 03 00 ff ff ff ff ff ff ff ff ff 01 ff ff ff ff
+    let succ = encode_success_response()
+    let exp_succ: Vec<u8> = [
+        0x01, 0x00, 0x0A,
+        0x03, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+        0xFF, 0xFF,
+        0xFF, 0xFF,
+    ]
+    assert bytes_eq(succ.view_of(), exp_succ.view_of())
+
+    // DataChunkWrapper with (id BIGINT: [10, 20], name VARCHAR: ["alpha", NULL])
+    // Matches real DuckDB v2.0.1 Capture 18 byte-for-byte!
+    let c_id = ColumnVector.from_i64([10, 20])
+    let c_name = ColumnVector.with_capacity(.Varchar, 2)
+    c_name.push_str("alpha")
+    c_name.push_null()
+    let batch = RowBatch.from_vectors([move c_id, move c_name])
+    assert batch.column_count() == 2
+    assert !batch.is_empty()
+
+    let w = BinaryWriter.new()
+    w.write_row_batch_wrapper(batch)
+    let exp_wrap: Vec<u8> = [
+        // unique_ptr present (01) + field 300 (2c 01)
+        0x01, 0x2C, 0x01,
+        // 100: rows = 2
+        0x64, 0x00, 0x02,
+        // 101: types = [BIGINT, VARCHAR]
+        0x65, 0x00, 0x02,
+        0x64, 0x00, 0x0E, 0xFF, 0xFF,
+        0x64, 0x00, 0x19, 0xFF, 0xFF,
+        // 102: columns (2)
+        0x66, 0x00, 0x02,
+        // Col 0 (BIGINT): has_validity=false, data=16B (10, 20)
+        0x64, 0x00, 0x00,
+        0x66, 0x00, 0x10,
+        0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xFF, 0xFF,
+        // Col 1 (V2_0_0 VARCHAR): has_validity=true, 8B mask 0xFD (bit 0=1, bit 1=0), 107=5, 108=[5,0], 109="alpha"
+        0x64, 0x00, 0x01,
+        0x65, 0x00, 0x08, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0x6B, 0x00, 0x05,
+        0x6C, 0x00, 0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x6D, 0x00, 0x05, 0x61, 0x6C, 0x70, 0x68, 0x61,
+        0xFF, 0xFF,
+        // End DataChunk (FF FF) + End DataChunkWrapper (FF FF)
+        0xFF, 0xFF, 0xFF, 0xFF,
+    ]
+    assert bytes_eq(w.as_bytes(), exp_wrap.view_of())
+
+    // Roundtrip decode
+    let r = BinaryReader.from_bytes(w.as_bytes())
+    let .Some(dec) = r.read_row_batch_wrapper()? else { assert false; return }
+    assert r.remaining() == 0
+    assert dec.equals(batch)
+    assert dec.get_value(0, 0).equals(.Int64(10))
+    assert dec.get_value(0, 1).equals(.Int64(20))
+    assert dec.get_value(1, 0).equals(.Varchar("alpha"))
+    assert dec.get_value(1, 1).is_null()
+
+    // Nullable wrapper absent (0x00)
+    let r_none = BinaryReader.from_bytes([0x00])
+    assert r_none.read_row_batch_wrapper()? is .None
+
+    // 65-row validity mask must be 16 bytes (2 u64 words)
+    let c65 = ColumnVector.with_capacity(.Int64, 65)
+    for i in 0..65 {
+        if i % 10 == 0 { c65.push_null() } else { c65.push_i64(i.to_i64()) }
+    }
+    assert c65.validity.count_valid(65) == 58
+    let w65 = BinaryWriter.new()
+    w65.write_row_batch(RowBatch.from_vectors([move c65]))
+    let r65 = BinaryReader.from_bytes(w65.as_bytes())
+    let dc65 = r65.read_row_batch()?
+    assert dc65.row_count == 65
+    assert dc65.get_value(0, 0).is_null()
+    assert dc65.get_value(0, 1).equals(.Int64(1))
+    assert dc65.get_value(0, 60).is_null()
+    assert dc65.get_value(0, 64).equals(.Int64(64))
+
+    // RowBatch.from_rows with custom narrow integer/float LogicalTypes
+    let specs: Vec<ColumnSpec> = [
+        ColumnSpec { name: "i8", ty: LogicalType.primitive(TYPE_ID_TINYINT) },
+        ColumnSpec { name: "i16", ty: LogicalType.primitive(TYPE_ID_SMALLINT) },
+        ColumnSpec { name: "i32", ty: LogicalType.primitive(TYPE_ID_INTEGER) },
+        ColumnSpec { name: "f32", ty: LogicalType.primitive(TYPE_ID_FLOAT) },
+        ColumnSpec.from_column_type("dt", .Date),
+    ]
+    let rows_in: Vec<Vec<Value>> = [
+        [.Int64(-5), .Int64(1024), .Int64(-99999), .Float64(1.5), .Date(19737)],
+        [.Null, .Int64(-300), .Null, .Float64(-2.25), .Null],
+    ]
+    let typed_batch = RowBatch.from_rows(specs.view_of(), rows_in.view_of())
+    let wt = BinaryWriter.new()
+    wt.write_row_batch(typed_batch)
+    let rt = BinaryReader.from_bytes(wt.as_bytes())
+    let dec_typed = rt.read_row_batch()?
+    assert rt.remaining() == 0
+    assert dec_typed.equals(typed_batch)
+}
+
+test "vector decoder handles constant sequence dictionary legacy varchar and complex types" {
+    // 1. CONSTANT_VECTOR (3 rows of constant 42 + 3 rows of constant 'abc' + 3 rows of constant NULL)
+    let w_const = BinaryWriter.new()
+    w_const.prop_u8(90, VECTOR_TYPE_CONSTANT)
+    w_const.prop_bool(100, false)
+    w_const.prop_data_ptr(102, [42, 0, 0, 0])
+    w_const.end_object()
+
+    w_const.prop_u8(90, VECTOR_TYPE_CONSTANT)
+    w_const.prop_bool(100, false)
+    w_const.prop_u64(107, 3)
+    w_const.prop_data_ptr(108, [3, 0, 0, 0])
+    w_const.prop_data_ptr(109, [0x61, 0x62, 0x63])
+    w_const.end_object()
+
+    w_const.prop_u8(90, VECTOR_TYPE_CONSTANT)
+    w_const.prop_bool(100, true)
+    w_const.prop_data_ptr(101, [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+    w_const.prop_data_ptr(102, [0, 0, 0, 0, 0, 0, 0, 0])
+    w_const.end_object()
+
+    let rc = BinaryReader.from_bytes(w_const.as_bytes())
+    let col0 = rc.read_vector(LogicalType.primitive(TYPE_ID_INTEGER), 3)?
+    let col1 = rc.read_vector(LogicalType.primitive(TYPE_ID_VARCHAR), 3)?
+    let col2 = rc.read_vector(LogicalType.primitive(TYPE_ID_BIGINT), 3)?
+    assert rc.remaining() == 0
+    for i in 0..3 {
+        assert col0.get_value(i).equals(.Int64(42))
+        assert col1.get_value(i).equals(.Varchar("abc"))
+        assert col2.get_value(i).is_null()
+    }
+
+    // 2. SEQUENCE_VECTOR (negative start = -5, increment = -2, count = 4 -> -5, -7, -9, -11)
+    let w_seq = BinaryWriter.new()
+    w_seq.prop_u8(90, VECTOR_TYPE_SEQUENCE)
+    w_seq.prop_i64(91, -5)
+    w_seq.prop_i64(92, -2)
+    w_seq.end_object()
+    let rs = BinaryReader.from_bytes(w_seq.as_bytes())
+    let cseq = rs.read_vector(LogicalType.primitive(TYPE_ID_BIGINT), 4)?
+    assert cseq.get_value(0).equals(.Int64(-5))
+    assert cseq.get_value(1).equals(.Int64(-7))
+    assert cseq.get_value(2).equals(.Int64(-9))
+    assert cseq.get_value(3).equals(.Int64(-11))
+
+    // 3. DICTIONARY_VECTOR (dict = ["even", "odd"], sel = [0, 1, 0, 1]) with legacy 102 VARCHAR
+    let w_dict = BinaryWriter.new()
+    w_dict.prop_u8(90, VECTOR_TYPE_DICTIONARY)
+    w_dict.prop_data_ptr(91, [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0])
+    w_dict.prop_u64(92, 2)
+    w_dict.prop_bool(100, false)
+    w_dict.write_field_id(102)
+    w_dict.write_uleb128(2)
+    w_dict.write_str("even")
+    w_dict.write_str("odd")
+    w_dict.end_object()
+    let rd = BinaryReader.from_bytes(w_dict.as_bytes())
+    let cdict = rd.read_vector(LogicalType.primitive(TYPE_ID_VARCHAR), 4)?
+    assert cdict.get_value(0).equals(.Varchar("even"))
+    assert cdict.get_value(1).equals(.Varchar("odd"))
+    assert cdict.get_value(2).equals(.Varchar("even"))
+    assert cdict.get_value(3).equals(.Varchar("odd"))
+
+    // 4. DECIMAL(4,2), DECIMAL(38,2), UUID (exact Capture 1 bytes), INTERVAL, TIME, LIST(VARCHAR), STRUCT, ARRAY, GEOMETRY, ENUM
+    let w_misc = BinaryWriter.new()
+    // DECIMAL(4, 2) = 1234 -> 12.34
+    w_misc.prop_bool(100, false)
+    w_misc.prop_data_ptr(102, [0xD2, 0x04])
+    w_misc.end_object()
+    // DECIMAL(38, 2) = -250 -> -2.50 (16B two's complement: lo = -250, hi = -1)
+    let neg_lo = (~250u64) + 1
+    let d38 = std.bytes.Bytes.with_capacity(16)
+    d38.push_u64_le(neg_lo)
+    d38.push_u64_le(std.u64.MAX)
+    w_misc.prop_bool(100, false)
+    w_misc.prop_data_ptr(102, d38.view_of())
+    w_misc.end_object()
+    // UUID = 550e8400-e29b-41d4-a716-446655440000 (exact bytes from DuckDB v2.0.1 Capture 1!)
+    w_misc.prop_bool(100, false)
+    w_misc.prop_data_ptr(
+        102,
+        [
+            0x00, 0x00, 0x44, 0x55, 0x66, 0x44, 0x16, 0xA7,
+            0xD4, 0x41, 0x9B, 0xE2, 0x00, 0x84, 0x0E, 0xD5,
+        ],
+    )
+    w_misc.end_object()
+    // INTERVAL = 3 days (months=0, days=3, micros=0)
+    w_misc.prop_bool(100, false)
+    w_misc.prop_data_ptr(
+        102,
+        [
+            0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ],
+    )
+    w_misc.end_object()
+    // TIME = 01:02:03.5 (3723500000 us)
+    let tb = std.bytes.Bytes.with_capacity(8)
+    tb.push_u64_le(3_723_500_000)
+    w_misc.prop_bool(100, false)
+    w_misc.prop_data_ptr(102, tb.view_of())
+    w_misc.end_object()
+    // LIST(VARCHAR) = [["main"], ["a", "b"]] (written via write_column)
+    w_misc.write_column(.ListVarchar([["main"], ["a", "b"]]))
+    // STRUCT(a BIGINT, b VARCHAR) = [{'a': 7, 'b': ok}]
+    w_misc.prop_bool(100, false)
+    w_misc.write_field_id(103)
+    w_misc.write_uleb128(2)
+    w_misc.write_column_vector(ColumnVector.from_i64([7]))
+    w_misc.write_column_vector(ColumnVector.from_str(["ok"]))
+    w_misc.end_object()
+    // ARRAY(BIGINT, 2) = [[10, 20]]
+    w_misc.prop_bool(100, false)
+    w_misc.prop_u64(103, 2)
+    w_misc.write_field_id(104)
+    w_misc.write_column_vector(ColumnVector.from_i64([10, 20]))
+    w_misc.end_object()
+    // GEOMETRY = [0x01, 0x02]
+    w_misc.prop_u64(99, 0)
+    w_misc.prop_bool(100, false)
+    w_misc.write_field_id(102)
+    w_misc.write_uleb128(1)
+    w_misc.write_data_ptr([0x01, 0x02])
+    w_misc.end_object()
+    // ENUM(["red", "blue"]) = [1] -> "blue"
+    w_misc.prop_bool(100, false)
+    w_misc.prop_data_ptr(102, [1])
+    w_misc.end_object()
+
+    let rm = BinaryReader.from_bytes(w_misc.as_bytes())
+    assert rm.read_vector(LogicalType.decimal(4, 2), 1)?.get_value(0).equals(.Float64(12.34))
+    assert rm.read_vector(LogicalType.decimal(38, 2), 1)?.get_value(0).equals(.Float64(-2.5))
+    assert rm.read_vector(LogicalType.primitive(TYPE_ID_UUID), 1)?.get_value(0).equals(.Varchar("550e8400-e29b-41d4-a716-446655440000"))
+    assert rm.read_vector(LogicalType.primitive(TYPE_ID_INTERVAL), 1)?.get_value(0).equals(.Varchar("3 days"))
+    assert rm.read_vector(LogicalType.primitive(TYPE_ID_TIME), 1)?.get_value(0).equals(.Varchar("01:02:03.5"))
+    let c_lv = rm.read_vector(LogicalType.list(LogicalType.primitive(TYPE_ID_VARCHAR)), 2)?
+    assert c_lv.get_value(0).equals(.Varchar("[main]"))
+    assert c_lv.get_value(1).equals(.Varchar("[a, b]"))
+    let st_ty = LogicalType.struct_ty([
+        StructField { name: "a", ty: LogicalType.primitive(TYPE_ID_BIGINT) },
+        StructField { name: "b", ty: LogicalType.primitive(TYPE_ID_VARCHAR) },
+    ])
+    assert rm.read_vector(st_ty, 1)?.get_value(0).equals(.Varchar("{'a': 7, 'b': ok}"))
+    let arr_ty = LogicalType.array_ty(LogicalType.primitive(TYPE_ID_BIGINT), 2)
+    assert rm.read_vector(arr_ty, 1)?.get_value(0).equals(.Varchar("[10, 20]"))
+    assert rm.read_vector(LogicalType.primitive(TYPE_ID_GEOMETRY), 1)?.get_value(0).equals(.Blob([0x01, 0x02]))
+    let enum_ty = LogicalType { id: TYPE_ID_ENUM, enum_values: ["red", "blue"] }
+    assert rm.read_vector(enum_ty, 1)?.get_value(0).equals(.Varchar("blue"))
+    assert rm.remaining() == 0
+}
+
+test "decode real duckdb v2.0.1 captured wire payloads verbatim" {
+    // 1. Real DuckDB v2.0.1 ConnectionRequest (Capture 0, 93 bytes)
+    let raw_conn_req: Vec<u8> = [
+        0x01, 0x00, 0x01, 0x03, 0x00, 0x03, 0xFF, 0xFF,
+        0x01, 0x00, 0x09, 0x74, 0x65, 0x73, 0x74, 0x74, 0x6F, 0x6B, 0x65, 0x6E,
+        0x02, 0x00, 0x06, 0x76, 0x32, 0x2E, 0x30, 0x2E, 0x31,
+        0x03, 0x00, 0x0B, 0x6C, 0x69, 0x6E, 0x75, 0x78, 0x5F, 0x61, 0x6D, 0x64, 0x36, 0x34,
+        0x04, 0x00, 0x03,
+        0x05, 0x00, 0x03,
+        0x06, 0x00, 0x24, 0x36, 0x35, 0x66, 0x37, 0x63, 0x37, 0x34, 0x62, 0x2D, 0x30, 0x34, 0x31,
+        0x36, 0x2D, 0x34, 0x31, 0x65, 0x36, 0x2D, 0x39, 0x36, 0x62, 0x62, 0x2D, 0x37, 0x36, 0x31, 0x64,
+        0x39, 0x32, 0x31, 0x30, 0x31, 0x31, 0x61, 0x36,
+        0x07, 0x00, 0x3C, 0xFF, 0xFF,
+    ]
+    let env_conn = Envelope.decode(raw_conn_req.view_of())?
+    assert env_conn.header.msg_type == .ConnectionRequest
+    assert env_conn.header.client_query_id == .Some(3)
+    if env_conn.body is .ConnectionRequest(cr) {
+        assert cr.auth_string == "testtoken"
+        assert cr.client_duckdb_version == "v2.0.1"
+        assert cr.client_platform == "linux_amd64"
+        assert cr.min_supported_quack_version == 3
+        assert cr.max_supported_quack_version == 3
+        assert cr.heartbeat_timeout_seconds == 60
+    } else {
+        assert false
+    }
+    // Re-encoding must match the real DuckDB v2.0.1 request byte-for-byte!
+    assert bytes_eq(env_conn.encode().view_of(), raw_conn_req.view_of())
+
+    // 2. Real DuckDB v2.0.1 SendDataRequest (4 rows: BIGINT, VARCHAR w/ NULLs at 1&3, DOUBLE, BOOL)
+    let raw_send: Vec<u8> = [
+        0x01, 0x00, 0x09,
+        0x02, 0x00, 0x20,
+        0x45, 0x45, 0x43, 0x41, 0x30, 0x46, 0x39, 0x38, 0x45, 0x33, 0x45, 0x34, 0x32, 0x36, 0x44, 0x38,
+        0x36, 0x41, 0x41, 0x43, 0x34, 0x37, 0x45, 0x36, 0x32, 0x36, 0x43, 0x35, 0x38, 0x37, 0x44, 0x39,
+        0x03, 0x00, 0x08, 0xFF, 0xFF,
+        0x01, 0x00, 0x24,
+        0x65, 0x36, 0x35, 0x38, 0x33, 0x33, 0x34, 0x34, 0x2D, 0x34, 0x65, 0x66, 0x32, 0x2D, 0x34, 0x65, 0x30, 0x30,
+        0x2D, 0x38, 0x31, 0x66, 0x34, 0x2D, 0x61, 0x65, 0x31, 0x36, 0x35, 0x34, 0x64, 0x66, 0x35, 0x34, 0x32, 0x30,
+        0x02, 0x00, 0x01, 0x04, 0x00, 0x01, 0xFF, 0xFF,
+        // Trailing raw DataChunk (4 rows x 4 cols)
+        0x64, 0x00, 0x04,
+        0x65, 0x00, 0x04,
+        0x64, 0x00, 0x0E, 0xFF, 0xFF,
+        0x64, 0x00, 0x19, 0xFF, 0xFF,
+        0x64, 0x00, 0x17, 0xFF, 0xFF,
+        0x64, 0x00, 0x0A, 0xFF, 0xFF,
+        0x66, 0x00, 0x04,
+        // Col 0 BIGINT: [0, 1, 2, 3]
+        0x64, 0x00, 0x00, 0x66, 0x00, 0x20,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xFF, 0xFF,
+        // Col 1 V2_0_0 VARCHAR: ["v_0", NULL, "v_2", NULL]
+        0x64, 0x00, 0x01,
+        0x65, 0x00, 0x08, 0xF5, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0x6B, 0x00, 0x06,
+        0x6C, 0x00, 0x10,
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x6D, 0x00, 0x06, 0x76, 0x5F, 0x30, 0x76, 0x5F, 0x32,
+        0xFF, 0xFF,
+        // Col 2 DOUBLE: [0.0, 1.5, 3.0, 4.5]
+        0x64, 0x00, 0x00, 0x66, 0x00, 0x20,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x40,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x40,
+        0xFF, 0xFF,
+        // Col 3 BOOL: [true, false, true, false]
+        0x64, 0x00, 0x00, 0x66, 0x00, 0x04, 0x01, 0x00, 0x01, 0x00,
+        0xFF, 0xFF, 0xFF, 0xFF,
+    ]
+    let env_sd = decode_envelope(raw_send.view_of())?
+    assert env_sd.header.msg_type == .SendDataRequest
+    if env_sd.body is .SendDataRequest(sr) {
+        assert sr.stream_id == "e6583344-4ef2-4e00-81f4-ae1654df5420"
+        assert sr.batch_index == .Some(1)
+        assert sr.total_batches is .None
+        assert sr.chunks.len() == 1
+        let dc = sr.chunks[0]
+        assert dc.row_count == 4
+        assert dc.get_value(0, 2).equals(.Int64(2))
+        assert dc.get_value(1, 0).equals(.Varchar("v_0"))
+        assert dc.get_value(1, 1).is_null()
+        assert dc.get_value(1, 2).equals(.Varchar("v_2"))
+        assert dc.get_value(1, 3).is_null()
+        assert dc.get_value(2, 1).equals(.Float64(1.5))
+        assert dc.get_value(2, 3).equals(.Float64(4.5))
+        assert dc.get_value(3, 0).equals(.Bool(true))
+        assert dc.get_value(3, 1).equals(.Bool(false))
+    } else {
+        assert false
+    }
+    // Re-encoding must also match the real DuckDB v2.0.1 SendDataRequest byte-for-byte!
+    assert bytes_eq(encode_envelope(env_sd).view_of(), raw_send.view_of())
+}
+
+test "all 14 protocol messages schema helpers values errors and constants" {
+    // Protocol & wire constants
+    assert PROTOCOL_VERSION == 3
+    assert DEFAULT_DUCKDB_VERSION == "v2.0.1"
+    assert DEFAULT_PLATFORM == "linux_amd64"
+    assert DEFAULT_INLINE_ROWS == 24576
+    assert MAX_HEARTBEAT_TIMEOUT_SECONDS == 9_223_372_036_854_775
+    assert CONTENT_TYPE == "application/vnd.duckdb"
+    assert ENDPOINT_PATH == "/quack"
+    assert STANDARD_VECTOR_SIZE == 2048
+
+    // All DuckDB LogicalTypeId / LogicalTypeInfoType / VectorType constants sanity check
+    let type_ids: Vec<u8> = [
+        TYPE_ID_INVALID, TYPE_ID_SQLNULL, TYPE_ID_UNKNOWN, TYPE_ID_ANY,
+        TYPE_ID_BOOLEAN, TYPE_ID_TINYINT, TYPE_ID_SMALLINT, TYPE_ID_INTEGER, TYPE_ID_BIGINT,
+        TYPE_ID_DATE, TYPE_ID_TIME, TYPE_ID_TIMESTAMP_SEC, TYPE_ID_TIMESTAMP_MS,
+        TYPE_ID_TIMESTAMP, TYPE_ID_TIMESTAMP_NS, TYPE_ID_DECIMAL, TYPE_ID_FLOAT, TYPE_ID_DOUBLE,
+        TYPE_ID_CHAR, TYPE_ID_VARCHAR, TYPE_ID_BLOB, TYPE_ID_INTERVAL,
+        TYPE_ID_UTINYINT, TYPE_ID_USMALLINT, TYPE_ID_UINTEGER, TYPE_ID_UBIGINT,
+        TYPE_ID_TIMESTAMP_TZ, TYPE_ID_TIMESTAMP_TZ_NS, TYPE_ID_TIME_TZ, TYPE_ID_TIME_NS,
+        TYPE_ID_BIT, TYPE_ID_BIGNUM, TYPE_ID_UHUGEINT, TYPE_ID_HUGEINT,
+        TYPE_ID_UUID, TYPE_ID_GEOMETRY, TYPE_ID_STRUCT, TYPE_ID_LIST, TYPE_ID_MAP,
+        TYPE_ID_ENUM, TYPE_ID_UNION, TYPE_ID_ARRAY, TYPE_ID_VARIANT, TYPE_ID_TUPLE,
+    ]
+    assert type_ids.len() == 44
+    let info_ids: Vec<u8> = [
+        TYPE_INFO_INVALID, TYPE_INFO_GENERIC, TYPE_INFO_DECIMAL, TYPE_INFO_STRING,
+        TYPE_INFO_LIST, TYPE_INFO_STRUCT, TYPE_INFO_ENUM, TYPE_INFO_UNBOUND,
+        TYPE_INFO_LEGACY_AGGREGATE_STATE, TYPE_INFO_ARRAY, TYPE_INFO_ANY,
+        TYPE_INFO_INTEGER_LITERAL, TYPE_INFO_TEMPLATE, TYPE_INFO_GEO,
+    ]
+    assert info_ids.len() == 14
+    let vec_ids: Vec<u8> = [
+        VECTOR_TYPE_FLAT, VECTOR_TYPE_FSST, VECTOR_TYPE_CONSTANT,
+        VECTOR_TYPE_DICTIONARY, VECTOR_TYPE_SEQUENCE, VECTOR_TYPE_SHREDDED,
+    ]
+    assert vec_ids.len() == 6
+
+    // ColumnType labels & constructors
+    assert ColumnType.Null.label() == "NULL"
+    assert ColumnType.Bool.label() == "BOOLEAN"
+    assert ColumnType.Int64.label() == "BIGINT"
+    assert ColumnType.Float64.label() == "DOUBLE"
+    assert ColumnType.Varchar.label() == "VARCHAR"
+    assert ColumnType.Date.label() == "DATE"
+    assert ColumnType.Timestamp.label() == "TIMESTAMP"
+    assert ColumnType.Blob.label() == "BLOB"
+
+    let _b = ColumnVector.from_bool([1, 0])
+    let _f = ColumnVector.from_f64([1.25, -2.5])
+    let _d = ColumnVector.from_date([19737])
+    let _ts = ColumnVector.from_timestamp([1_705_276_800_000_000])
+    let _bl = ColumnVector.from_blob([[0xDE, 0xAD]])
+    assert _b.get_value(0).equals(.Bool(true))
+    assert _f.get_value(1).equals(.Float64(-2.5))
+    assert _d.get_value(0).to_display_str() == "2024-01-15"
+    assert _ts.get_value(0).to_display_str() == "2024-01-15 00:00:00"
+    assert _bl.get_value(0).to_display_str() == "\\xDE\\xAD"
+
+    // Value.cast_to coverage
+    assert Value.Varchar("2024-01-15").cast_to(.Date).equals(.Date(19737))
+    assert Value.Varchar("2024-01-15").cast_to(.Timestamp).equals(.Timestamp(1_705_276_800_000_000))
+    assert Value.Varchar("true").cast_to(.Bool).equals(.Bool(true))
+    assert Value.Varchar("42").cast_to(.Int64).equals(.Int64(42))
+    assert Value.Varchar("3.5").cast_to(.Float64).equals(.Float64(3.5))
+    assert Value.Int64(7).cast_to(.Varchar).equals(.Varchar("7"))
+    assert Value.Varchar("hi").cast_to(.Blob).equals(.Blob([0x68, 0x69]))
+
+    // MessageType roundtrip and labels
+    let all_types: Vec<MessageType> = [
+        .Invalid, .ConnectionRequest, .ConnectionResponse, .PrepareRequest, .PrepareResponse,
+        .FetchRequest, .FetchResponse, .SendDataRequest, .SuccessResponse, .DisconnectMessage,
+        .CancelRequest, .SendDataResponse, .Acknowledgement, .HeartbeatRequest, .ErrorResponse,
+    ]
+    for mt in all_types {
+        assert MessageType.from_wire(mt.to_wire()) == mt
+        assert !mt.label().is_empty()
+    }
+
+    // PrepareResponse.with_schema + LIST(VARCHAR) lossless roundtrip + PrepareResponse.schema
+    let specs: Vec<ColumnSpec> = [
+        ColumnSpec.from_column_type("oid", .Int64),
+        ColumnSpec { name: "schema_path", ty: LogicalType.list(LogicalType.primitive(TYPE_ID_VARCHAR)) },
+    ]
+    let sch_batch = RowBatch.from_columns([
+        .Flat(ColumnVector.from_i64([500, 20001])),
+        .ListVarchar([["main"], ["analytics", "v2"]]),
+    ])
+    let prep_resp = PrepareResponse.with_schema(
+        specs.view_of(),
+        [move sch_batch],
+        HugeInt { upper: 1, lower: 99 },
+        false,
+    )
+    assert prep_resp.schema() == specs
+    let env_pr = Envelope {
+        header: MessageHeader { msg_type: .PrepareResponse, connection_id: "C1", client_query_id: .Some(7) }
+        body: .PrepareResponse(move prep_resp)
+    }
+    let dec_pr = decode_envelope(encode_envelope(env_pr).view_of())?
+    assert envelope_eq(env_pr, dec_pr)
+    if dec_pr.body is .PrepareResponse(pr) {
+        assert pr.schema() == specs
+        assert pr.results[0].get_value(1, 1).equals(.Varchar("[analytics, v2]"))
+    } else {
+        assert false
+    }
+
+    // encode_error_response helper
+    let err_bytes = encode_error_response("Catalog Error: table missing", "Catalog")
+    let dec_err = decode_envelope(err_bytes.view_of())?
+    assert dec_err.header.msg_type == .ErrorResponse
+    if dec_err.body is .ErrorResponse(er) {
+        assert er.message == "Catalog Error: table missing"
+        assert er.exception_type == "Catalog"
+    } else {
+        assert false
+    }
+
+    // Error.message coverage for every Error variant
+    let errs: Vec<Error> = [
+        .UnexpectedEof { needed: 4, remaining: 1 },
+        .FieldMismatch { expected: 100, got: 99 },
+        .ExpectedTerminator { got: 1 },
+        .Overflow { message: "too big" },
+        .InvalidValue { message: "bad" },
+        .UnsupportedType { type_id: 250 },
+    ]
+    for e in errs {
+        assert !e.message().is_empty()
+    }
+}
+
+test "extended duckdb types and decoder error diagnostics" {
+    // Extended scalar types: UTINYINT, USMALLINT, UINTEGER, UBIGINT, TIMESTAMP_SEC/MS/NS,
+    // TIME_TZ, TIME_NS, DECIMAL(9,2), DECIMAL(18,4), HUGEINT, LIST with NULL, MAP
+    let w = BinaryWriter.new()
+
+    // UTINYINT = 250
+    w.prop_bool(100, false)
+    w.prop_data_ptr(102, [250])
+    w.end_object()
+    // USMALLINT = 60000 (0xEA60)
+    w.prop_bool(100, false)
+    w.prop_data_ptr(102, [0x60, 0xEA])
+    w.end_object()
+    // UINTEGER = 70000 (0x00011170)
+    w.prop_bool(100, false)
+    w.prop_data_ptr(102, [0x70, 0x11, 0x01, 0x00])
+    w.end_object()
+    // TIMESTAMP_SEC = 10 -> 10_000_000 us
+    let b8 = std.bytes.Bytes.with_capacity(8)
+    b8.push_u64_le(10)
+    w.prop_bool(100, false)
+    w.prop_data_ptr(102, b8.view_of())
+    w.end_object()
+    // TIMESTAMP_MS = 25 -> 25_000 us
+    let b8ms = std.bytes.Bytes.with_capacity(8)
+    b8ms.push_u64_le(25)
+    w.prop_bool(100, false)
+    w.prop_data_ptr(102, b8ms.view_of())
+    w.end_object()
+    // TIMESTAMP_NS = 5000 -> 5 us
+    let b8ns = std.bytes.Bytes.with_capacity(8)
+    b8ns.push_u64_le(5000)
+    w.prop_bool(100, false)
+    w.prop_data_ptr(102, b8ns.view_of())
+    w.end_object()
+    // TIME_TZ: 1_000_000 us packed in upper 40 bits (<< 24)
+    let b8tz = std.bytes.Bytes.with_capacity(8)
+    b8tz.push_u64_le(1_000_000u64 << 24)
+    w.prop_bool(100, false)
+    w.prop_data_ptr(102, b8tz.view_of())
+    w.end_object()
+    // TIME_NS: 2_000_000_000 ns -> 00:00:02
+    let b8tns = std.bytes.Bytes.with_capacity(8)
+    b8tns.push_u64_le(2_000_000_000)
+    w.prop_bool(100, false)
+    w.prop_data_ptr(102, b8tns.view_of())
+    w.end_object()
+    // DECIMAL(9, 2) = 123456 -> 1234.56 (4B i32)
+    let b4dec = std.bytes.Bytes.with_capacity(4)
+    b4dec.push_u32_le(123456)
+    w.prop_bool(100, false)
+    w.prop_data_ptr(102, b4dec.view_of())
+    w.end_object()
+    // DECIMAL(18, 4) = 100000 -> 10.0 (8B i64)
+    let b8dec = std.bytes.Bytes.with_capacity(8)
+    b8dec.push_u64_le(100000)
+    w.prop_bool(100, false)
+    w.prop_data_ptr(102, b8dec.view_of())
+    w.end_object()
+    // HUGEINT = 999 (16B: lo=999, hi=0)
+    let b16 = std.bytes.Bytes.with_capacity(16)
+    b16.push_u64_le(999)
+    b16.push_u64_le(0)
+    w.prop_bool(100, false)
+    w.prop_data_ptr(102, b16.view_of())
+    w.end_object()
+    // LIST(VARCHAR) with outer NULL on row 1 (falls back to flat formatted Varchar)
+    w.prop_bool(100, true)
+    w.prop_data_ptr(101, [0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+    w.prop_u64(104, 1)
+    w.write_field_id(105)
+    w.write_uleb128(2)
+    w.prop_u64(100, 0)
+    w.prop_u64(101, 1)
+    w.end_object()
+    w.prop_u64(100, 0)
+    w.prop_u64(101, 0)
+    w.end_object()
+    w.write_field_id(106)
+    w.write_column_vector(ColumnVector.from_str(["only"]))
+    w.end_object()
+
+    let r = BinaryReader.from_bytes(w.as_bytes())
+    assert r.read_vector(LogicalType.primitive(TYPE_ID_UTINYINT), 1)?.get_value(0).equals(.Int64(250))
+    assert r.read_vector(LogicalType.primitive(TYPE_ID_USMALLINT), 1)?.get_value(0).equals(.Int64(60000))
+    assert r.read_vector(LogicalType.primitive(TYPE_ID_UINTEGER), 1)?.get_value(0).equals(.Int64(70000))
+    assert r.read_vector(LogicalType.primitive(TYPE_ID_TIMESTAMP_SEC), 1)?.get_value(0).equals(.Timestamp(10_000_000))
+    assert r.read_vector(LogicalType.primitive(TYPE_ID_TIMESTAMP_MS), 1)?.get_value(0).equals(.Timestamp(25_000))
+    assert r.read_vector(LogicalType.primitive(TYPE_ID_TIMESTAMP_NS), 1)?.get_value(0).equals(.Timestamp(5))
+    assert r.read_vector(LogicalType.primitive(TYPE_ID_TIME_TZ), 1)?.get_value(0).equals(.Varchar("00:00:01"))
+    assert r.read_vector(LogicalType.primitive(TYPE_ID_TIME_NS), 1)?.get_value(0).equals(.Varchar("00:00:02"))
+    assert r.read_vector(LogicalType.decimal(9, 2), 1)?.get_value(0).equals(.Float64(1234.56))
+    assert r.read_vector(LogicalType.decimal(18, 4), 1)?.get_value(0).equals(.Float64(10.0))
+    assert r.read_vector(LogicalType.primitive(TYPE_ID_HUGEINT), 1)?.get_value(0).equals(.Int64(999))
+    let lcol = r.read_column(LogicalType.list(LogicalType.primitive(TYPE_ID_VARCHAR)), 2)?
+    assert lcol.get_value(0).equals(.Varchar("[only]"))
+    assert lcol.get_value(1).is_null()
+    assert r.remaining() == 0
+
+    // Real decoder error paths for all 6 Error variants
+    let r_eof = BinaryReader.from_bytes([0x01])
+    assert (try r_eof.read_u16_le()) is .Err(.UnexpectedEof { .. })
+
+    let r_fm = BinaryReader.from_bytes([0x02, 0x00])
+    assert (try r_fm.expect_field(1)) is .Err(.FieldMismatch { expected: 1, got: 2 })
+
+    let r_term = BinaryReader.from_bytes([0x01, 0x00])
+    assert (try r_term.end_object()) is .Err(.ExpectedTerminator { got: 1 })
+
+    let r_bad_utf8 = BinaryReader.from_bytes([0x02, 0xFF, 0xFE])
+    assert (try r_bad_utf8.read_str()) is .Err(.InvalidValue { .. })
+
+    let w_unsup = BinaryWriter.new()
+    w_unsup.prop_bool(100, false)
+    w_unsup.end_object()
+    let r_unsup = BinaryReader.from_bytes(w_unsup.as_bytes())
+    assert (try r_unsup.read_vector(LogicalType.primitive(TYPE_ID_VARIANT), 1)) is .Err(.UnsupportedType { type_id: 109 })
+
+    // Invalid message type 0 -> InvalidValue
+    let r_inv = encode_envelope(Envelope {
+        header: MessageHeader { msg_type: .Invalid }
+        body: .SuccessResponse
+    })
+    assert (try decode_envelope(r_inv.view_of())) is .Err(.InvalidValue { .. })
+}
+
+// ============================================================================
+// 2. Property-Based Testing (PBT) & Wire Fuzz Safety Suite (`pkg/verify`)
+// ============================================================================
+
+test "pbt varint float string optional_idx hugeint and logical_type roundtrip" {
+    verify.property(name: "quack_varint_types", seed: 0x5155_3101u64, trials: 300) { mut t =>
+        let n = t.uint_span(1, 16)
+        let us: Vec<u64> = Vec.with_capacity(n)
+        let ss: Vec<i64> = Vec.with_capacity(n)
+        let fs: Vec<f64> = Vec.with_capacity(n)
+        let strs: Vec<str> = Vec.with_capacity(n)
+        let opts: Vec<Option<u64>> = Vec.with_capacity(n)
+        let hs: Vec<HugeInt> = Vec.with_capacity(n)
+        let lt = draw_logical_type(mut t, 0)
+
+        let w = BinaryWriter.new()
+        w.write_logical_type(lt)
+        for _i in 0..n {
+            let u = draw_u64(mut t)
+            let s = draw_i64(mut t)
+            let f = draw_f64(mut t)
+            let st = draw_varchar(mut t)
+            let o = draw_opt_idx(mut t)
+            let h = draw_hugeint(mut t)
+
+            w.write_uleb128(u)
+            w.write_sleb128(s)
+            w.write_f64_le(f)
+            w.write_str(st)
+            w.write_optional_idx(o)
+            w.write_hugeint(h)
+
+            us.push(u)
+            ss.push(s)
+            fs.push(f)
+            strs.push(move st)
+            opts.push(o)
+            hs.push(h)
+        }
+
+        let r = BinaryReader.from_bytes(w.as_bytes())
+        let rlt = try r.read_logical_type()
+        if !(rlt is .Ok(vlt) && vlt == lt) { return false }
+        for i in 0..n {
+            let ru = try r.read_uleb128()
+            if !(ru is .Ok(vu) && vu == us[i]) { return false }
+            let rs = try r.read_sleb128()
+            if !(rs is .Ok(vs) && vs == ss[i]) { return false }
+            let rf = try r.read_f64_le()
+            if !(rf is .Ok(vf) && Value.Float64(vf).equals(.Float64(fs[i]))) { return false }
+            let rst = try r.read_str()
+            if !(rst is .Ok(vst) && vst == strs[i]) { return false }
+            let ro = try r.read_optional_idx()
+            if !(ro is .Ok(vo) && vo == opts[i]) { return false }
+            let rh = try r.read_hugeint()
+            if !(rh is .Ok(vh) && vh == hs[i]) { return false }
+        }
+        r.remaining() == 0
+    }
+}
+
+test "pbt v2_0_0 varchar list_varchar and multi-word validity row_batch roundtrip" {
+    verify.property(name: "quack_row_batch_v200", seed: 0x5155_3102u64, trials: 150) { mut t =>
+        let rows = draw_rows_multi_word(mut t)
+        let ncols = t.uint_span(1, 7)
+        t.show("rows", rows)
+        t.show("ncols", ncols)
+
+        let cols: Vec<Column> = Vec.with_capacity(ncols)
+        for ci in 0..ncols {
+            if ci == 0 {
+                // Always include a V2_0_0 VARCHAR column
+                cols.push(.Flat(draw_col_vec(mut t, .Varchar, rows)))
+            } else if ci == 1 && t.pick(5) == 0 {
+                let lrows: Vec<Vec<str>> = Vec.with_capacity(rows)
+                for _r in 0..rows {
+                    let k = t.uint_span(0, 3)
+                    let elems: Vec<str> = Vec.with_capacity(k)
+                    for _j in 0..k { elems.push(draw_varchar(mut t)) }
+                    lrows.push(move elems)
+                }
+                cols.push(.ListVarchar(move lrows))
+            } else {
+                let ty: ColumnType = match t.pick(8) {
+                    0 => .Null
+                    1 => .Bool
+                    2 => .Int64
+                    3 => .Float64
+                    4 => .Varchar
+                    5 => .Blob
+                    6 => .Date
+                    _ => .Timestamp
+                }
+                cols.push(.Flat(draw_col_vec(mut t, ty, rows)))
+            }
+        }
+        let batch = RowBatch.from_columns(move cols)
+
+        // 1. Direct write_row_batch / read_row_batch roundtrip
+        let w1 = BinaryWriter.new()
+        w1.write_row_batch(batch)
+        let r1 = BinaryReader.from_bytes(w1.as_bytes())
+        let dec1 = try r1.read_row_batch()
+        let .Ok(b1) = move dec1 else { return false }
+        if r1.remaining() != 0 || !batch.equals(b1) { return false }
+
+        // 2. Wrapped write_row_batch_wrapper / read_row_batch_wrapper roundtrip
+        let w2 = BinaryWriter.new()
+        w2.write_row_batch_wrapper(batch)
+        let r2 = BinaryReader.from_bytes(w2.as_bytes())
+        let dec2 = try r2.read_row_batch_wrapper()
+        let .Ok(.Some(b2)) = move dec2 else { return false }
+        r2.remaining() == 0 && batch.equals(b2)
+    }
+}
+
+test "pbt all 14 request and response envelope framing roundtrips" {
+    verify.property(name: "quack_envelope_roundtrip", seed: 0x5155_3104u64, trials: 200) { mut t =>
+        let conn_id = if t.bool() { "" } else { t.ascii(16) }
+        let client_qid = draw_opt_idx(mut t)
+        let kind = t.pick(14)
+        t.show("kind", kind)
+
+        let env: Envelope = match kind {
+            0 => Envelope {
+                header: MessageHeader { msg_type: .ConnectionRequest, connection_id: move conn_id, client_query_id: client_qid }
+                body: .ConnectionRequest(ConnectionRequest {
+                    auth_string: t.ascii(20)
+                    client_duckdb_version: t.ascii(12)
+                    client_platform: t.ascii(12)
+                    min_supported_quack_version: draw_u64(mut t)
+                    max_supported_quack_version: draw_u64(mut t)
+                    client_id: t.ascii(24)
+                    heartbeat_timeout_seconds: draw_u64(mut t)
+                })
+            }
+            1 => Envelope {
+                header: MessageHeader { msg_type: .ConnectionResponse, connection_id: move conn_id, client_query_id: client_qid }
+                body: .ConnectionResponse(ConnectionResponse {
+                    server_duckdb_version: t.ascii(12)
+                    server_platform: t.ascii(12)
+                    quack_version: draw_u64(mut t)
+                    heartbeat_timeout_seconds: draw_u64(mut t)
+                })
+            }
+            2 => Envelope {
+                header: MessageHeader { msg_type: .PrepareRequest, connection_id: move conn_id, client_query_id: client_qid }
+                body: .PrepareRequest(PrepareRequest {
+                    sql_query: draw_varchar(mut t)
+                    query_uuid: draw_hugeint(mut t)
+                    inline_rows: draw_opt_idx(mut t)
+                })
+            }
+            3 => {
+                let nb = t.uint_span(0, 2)
+                let results: Vec<RowBatch> = Vec.with_capacity(nb)
+                for _i in 0..nb { results.push(draw_small_batch(mut t)) }
+                let nspec = t.uint_span(0, 4)
+                let rtypes: Vec<LogicalType> = Vec.with_capacity(nspec)
+                let rnames: Vec<str> = Vec.with_capacity(nspec)
+                for i in 0..nspec {
+                    rtypes.push(draw_logical_type(mut t, 0))
+                    rnames.push("col_$i")
+                }
+                Envelope {
+                    header: MessageHeader { msg_type: .PrepareResponse, connection_id: move conn_id, client_query_id: client_qid }
+                    body: .PrepareResponse(PrepareResponse {
+                        result_types: move rtypes
+                        result_names: move rnames
+                        needs_more_fetch: t.bool()
+                        results: move results
+                        query_uuid: draw_hugeint(mut t)
+                    })
+                }
+            }
+            4 => Envelope {
+                header: MessageHeader { msg_type: .FetchRequest, connection_id: move conn_id, client_query_id: client_qid }
+                body: .FetchRequest(FetchRequest {
+                    query_uuid: draw_hugeint(mut t)
+                    batch_index: draw_u64(mut t)
+                    ack_index: draw_u64(mut t)
+                })
+            }
+            5 => {
+                let nb = t.uint_span(0, 2)
+                let chunks: Vec<RowBatch> = Vec.with_capacity(nb)
+                for _i in 0..nb { chunks.push(draw_small_batch(mut t)) }
+                Envelope {
+                    header: MessageHeader { msg_type: .FetchResponse, connection_id: move conn_id, client_query_id: client_qid }
+                    body: .FetchResponse(FetchResponse {
+                        chunk_count: nb
+                        total_batches: draw_opt_idx(mut t)
+                        batch_index: draw_opt_idx(mut t)
+                        chunks: move chunks
+                    })
+                }
+            }
+            6 => {
+                let nb = t.uint_span(0, 2)
+                let chunks: Vec<RowBatch> = Vec.with_capacity(nb)
+                for _i in 0..nb { chunks.push(draw_small_batch(mut t)) }
+                Envelope {
+                    header: MessageHeader { msg_type: .SendDataRequest, connection_id: move conn_id, client_query_id: client_qid }
+                    body: .SendDataRequest(SendDataRequest {
+                        stream_id: t.ascii(16)
+                        chunk_count: nb
+                        total_batches: draw_opt_idx(mut t)
+                        batch_index: draw_opt_idx(mut t)
+                        chunks: move chunks
+                    })
+                }
+            }
+            7 => Envelope {
+                header: MessageHeader { msg_type: .SuccessResponse, connection_id: move conn_id, client_query_id: client_qid }
+                body: .SuccessResponse
+            }
+            8 => Envelope {
+                header: MessageHeader { msg_type: .DisconnectMessage, connection_id: move conn_id, client_query_id: client_qid }
+                body: .DisconnectMessage
+            }
+            9 => Envelope {
+                header: MessageHeader { msg_type: .CancelRequest, connection_id: move conn_id, client_query_id: client_qid }
+                body: .CancelRequest(CancelRequest { query_uuid: draw_hugeint(mut t) })
+            }
+            10 => Envelope {
+                header: MessageHeader { msg_type: .SendDataResponse, connection_id: move conn_id, client_query_id: client_qid }
+                body: .SendDataResponse(SendDataResponse { accept_budget: draw_opt_idx(mut t) })
+            }
+            11 => Envelope {
+                header: MessageHeader { msg_type: .Acknowledgement, connection_id: move conn_id, client_query_id: client_qid }
+                body: .Acknowledgement(Acknowledgement { query_uuid: draw_hugeint(mut t) })
+            }
+            12 => Envelope {
+                header: MessageHeader { msg_type: .HeartbeatRequest, connection_id: move conn_id, client_query_id: client_qid }
+                body: .HeartbeatRequest
+            }
+            _ => {
+                let ninfo = t.uint_span(0, 4)
+                let extra: Vec<(str, str)> = Vec.with_capacity(ninfo)
+                for i in 0..ninfo {
+                    extra.push(("k$i", draw_varchar(mut t)))
+                }
+                Envelope {
+                    header: MessageHeader { msg_type: .ErrorResponse, connection_id: move conn_id, client_query_id: client_qid }
+                    body: .ErrorResponse(ErrorResponse {
+                        message: draw_varchar(mut t)
+                        exception_type: t.ascii(16)
+                        extra_info: move extra
+                        must_invalidate: t.bool()
+                    })
+                }
+            }
+        }
+
+        let wire1 = encode_envelope(env)
+        let dec = try decode_envelope(wire1.view_of())
+        let .Ok(env2) = move dec else { return false }
+        if !envelope_eq(env, env2) { return false }
+        let wire2 = encode_envelope(env2)
+        bytes_eq(wire1.view_of(), wire2.view_of())
+    }
+}
+
+test "pbt wire fuzz safety on arbitrary truncated and mutated bytes" {
+    let valid_conn = encode_envelope(Envelope {
+        header: MessageHeader { msg_type: .ConnectionRequest, client_query_id: .Some(1) }
+        body: .ConnectionRequest(ConnectionRequest {
+            auth_string: "fuzz-secret"
+            client_duckdb_version: "v2.0.1"
+            client_platform: "linux_amd64"
+            min_supported_quack_version: 3
+            max_supported_quack_version: 3
+            client_id: "fuzz-client"
+            heartbeat_timeout_seconds: 60
+        })
+    })
+    let valid_prep = encode_envelope(Envelope {
+        header: MessageHeader { msg_type: .PrepareResponse, connection_id: "CONN1" }
+        body: .PrepareResponse(PrepareResponse {
+            result_types: [LogicalType.primitive(TYPE_ID_BIGINT), LogicalType.primitive(TYPE_ID_VARCHAR)]
+            result_names: ["id", "name"]
+            results: [RowBatch.from_vectors([
+                ColumnVector.from_i64([1, 2]),
+                ColumnVector.from_str(["alpha", "beta"]),
+            ])]
+            query_uuid: HugeInt { upper: 1, lower: 2 }
+        })
+    })
+
+    verify.property(name: "quack_wire_fuzz", seed: 0x5155_3103u64, trials: 300) { mut t =>
+        let mode = t.pick(4)
+        let wire: Vec<u8> = match mode {
+            0 => t.bytes(200)
+            1 => {
+                // Valid header prefix + random message type + arbitrary trailing garbage
+                let tail = t.bytes(160)
+                let out = std.bytes.Bytes.with_capacity(tail.len() + 4)
+                out.push_u16_le(1)
+                out.push_byte(t.draw<u8>())
+                out.push_bytes(tail.view_of())
+                std.bytes.Bytes.into_vec(move out)
+            }
+            2 => {
+                // Mutated & truncated valid ConnectionRequest
+                let mutated = valid_conn.clone()
+                let flips = t.uint_span(1, 4)
+                for _f in 0..flips {
+                    if !mutated.is_empty() {
+                        let idx = t.pick(mutated.len())
+                        mutated[idx] = t.draw<u8>()
+                    }
+                }
+                let new_len = t.uint_span(0, mutated.len())
+                mutated.truncate(new_len)
+                mutated
+            }
+            _ => {
+                // Mutated & truncated valid PrepareResponse with DataChunkWrapper
+                let mutated = valid_prep.clone()
+                let flips = t.uint_span(1, 4)
+                for _f in 0..flips {
+                    if !mutated.is_empty() {
+                        let idx = t.pick(mutated.len())
+                        mutated[idx] = t.draw<u8>()
+                    }
+                }
+                let new_len = t.uint_span(0, mutated.len())
+                mutated.truncate(new_len)
+                mutated
+            }
+        }
+        t.show("mode", mode)
+        t.show("wire_len", wire.len())
+
+        // All top-level and low-level decoders must fail cleanly with Error and never trap
+        let _ = try decode_envelope(wire.view_of())
+        let r_lt = BinaryReader.from_bytes(wire.view_of())
+        let _ = try r_lt.read_logical_type()
+        let r_ch = BinaryReader.from_bytes(wire.view_of())
+        let _ = try r_ch.read_row_batch()
+        let r_wr = BinaryReader.from_bytes(wire.view_of())
+        let _ = try r_wr.read_row_batch_wrapper()
+        let r_u = BinaryReader.from_bytes(wire.view_of())
+        let _ = try r_u.read_uleb128()
+        let r_s = BinaryReader.from_bytes(wire.view_of())
+        let _ = try r_s.read_sleb128()
+        let r_st = BinaryReader.from_bytes(wire.view_of())
+        let _ = try r_st.read_str()
+        let r_mp = BinaryReader.from_bytes(wire.view_of())
+        let _ = try r_mp.read_str_map()
+        true
+    }
+}

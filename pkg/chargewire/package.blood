@@ -1,0 +1,9 @@
+/// `chargewire`: pure-Blood Chargewire 1.0 HTTP/Arrow IPC SQL & ADBC server protocol library.
+/// Engine-agnostic protocol state machine + rich Arrow IPC codec; zero `unsafe`, zero FFI.
+Package {
+    name: "chargewire"
+    version: "0.1.0"
+    caps: [.Clock, .Random]
+    deps: [Dep { name: "arrow", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

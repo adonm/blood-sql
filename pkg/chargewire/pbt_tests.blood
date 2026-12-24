@@ -1,0 +1,514 @@
+namespace chargewire
+
+// ============================================================================
+// Property-Based Testing (PBT) & Fuzz-Safety Suite (`verify.property`)
+// Covers Arrow IPC round-trips across all types (primitives, Decimal128,
+// MonthDayNanoInterval, List, Struct, Map, multi-word null bitmaps, LZ4/Zstd),
+// SQL parameter binding & LIKE invariants, and wire + HTTP fuzz safety.
+// ============================================================================
+
+priv fn cw_draw_i64(mut t: std.Tape) -> i64 {
+    match t.pick(12u64) {
+        0u64 => 0i64
+        1u64 => 1i64
+        2u64 => -1i64
+        3u64 => 127i64
+        4u64 => -128i64
+        5u64 => 32767i64
+        6u64 => -32768i64
+        7u64 => 2_147_483_647i64
+        8u64 => -2_147_483_648i64
+        9u64 => std.i64.MIN
+        10u64 => std.i64.MAX
+        _ => t.draw<i64>()
+    }
+}
+
+priv fn cw_draw_f64(mut t: std.Tape) -> f64 {
+    match t.pick(9u64) {
+        0u64 => 0.0
+        1u64 => -0.0
+        2u64 => 1.0
+        3u64 => -1.0
+        4u64 => std.f64.NAN
+        5u64 => std.f64.INFINITY
+        6u64 => -std.f64.INFINITY
+        7u64 => std.f64.MIN_POSITIVE
+        _ => t.int_span(-10_000_000i64, 10_000_000i64).to_f64() / 100.0
+    }
+}
+
+priv fn cw_draw_rows_multi_word(mut t: std.Tape) -> u64 {
+    // Emphasize 64-bit validity bitmap boundaries!
+    match t.pick(11u64) {
+        0u64 => 1u64
+        1u64 => 63u64
+        2u64 => 64u64
+        3u64 => 65u64
+        4u64 => 127u64
+        5u64 => 128u64
+        6u64 => 129u64
+        7u64 => 192u64
+        _ => t.uint_span(1u64, 200u64)
+    }
+}
+
+priv fn cw_draw_codec(mut t: std.Tape) -> str {
+    match t.pick(3u64) {
+        0u64 => "none"
+        1u64 => "lz4_frame"
+        _ => "zstd"
+    }
+}
+
+priv fn cw_draw_col(mut t: std.Tape, ty: ColumnType, rows: u64) -> ColumnVector {
+    let col = ColumnVector.with_capacity(ty, rows)
+    let null_mode = t.pick(5u64)
+    for r in 0u64..rows {
+        let is_null = match null_mode {
+            0u64 => false
+            1u64 => true
+            2u64 => r == 0u64 || r == 63u64 || r == 64u64 || r == 127u64 || r == 128u64 || r + 1u64 == rows
+            _ => t.pick(4u64) == 0u64
+        }
+        if is_null {
+            col.push_null()
+        } else {
+            match ty {
+                .Null => col.push_null()
+                .Bool => col.push_bool(t.bool())
+                .Int64 => col.push_i64(cw_draw_i64(mut t))
+                .Float64 => col.push_f64(cw_draw_f64(mut t))
+                .Varchar => col.push_str(if t.bool() { t.ascii(32u64) } else { t.utf8(24u64) })
+                .Date => col.push_i64(t.int_span(-365_000i64, 365_000i64))
+                .Timestamp => col.push_i64(cw_draw_i64(mut t))
+                .Blob => col.push_blob(t.bytes(24u64))
+            }
+        }
+    }
+    col
+}
+
+test "pbt arrow ipc primitive roundtrip multi-word null bitmaps and compression" {
+    verify.property(name: "cw_arrow_primitives_rt", seed: 0x4357_0101u64, trials: 120u64) { mut t =>
+        let rows = cw_draw_rows_multi_word(mut t)
+        let ncols = t.uint_span(1u64, 7u64)
+        let codec = cw_draw_codec(mut t)
+        t.show("rows", rows)
+        t.show("ncols", ncols)
+        t.show("codec", codec)
+
+        let specs: Vec<ColumnSpec> = Vec.with_capacity(ncols)
+        let cols: Vec<ColumnVector> = Vec.with_capacity(ncols)
+        for ci in 0u64..ncols {
+            let ty: ColumnType = match t.pick(8u64) {
+                0u64 => .Bool
+                1u64 => .Int64
+                2u64 => .Float64
+                3u64 => .Varchar
+                4u64 => .Date
+                5u64 => .Timestamp
+                6u64 => .Blob
+                _ => .Null
+            }
+            specs.push(ColumnSpec.new("c$ci", ty))
+            cols.push(cw_draw_col(mut t, ty, rows))
+        }
+        let schema = Schema.new(move specs)
+        let batch = RowBatch.from_columns(move cols)
+
+        let encoded = match (try encode_arrow_stream(schema, [batch.clone()], codec)) {
+            .Ok(bs) => move bs
+            .Err(_) => return false
+        }
+        let decoded = match (try decode_arrow_stream_strict(encoded.view_of())) {
+            .Ok(v) => move v
+            .Err(_) => return false
+        }
+        let (out_schema, out_batches) = move decoded
+        if out_schema.len() != schema.len() { return false }
+        if out_batches.len() != 1u64 { return false }
+        batch.equals(out_batches[0u64])
+    }
+}
+
+test "pbt arrow ipc decimal128 exact roundtrip and precision bounds" {
+    verify.property(name: "cw_decimal128_rt", seed: 0x4357_0102u64, trials: 150u64) { mut t =>
+        let prec = t.uint_span(1u64, 18u64).to_u8()
+        let scale = t.int_span(0i64, prec.to_i64()).to_i8()
+        let rows = t.uint_span(1u64, 66u64)
+        let codec = cw_draw_codec(mut t)
+
+        // Compute max magnitude fitting in `prec` digits (capped safely inside i64).
+        let max_mag: i64 = 1
+        let d_lim = std.num.min(prec.to_u64(), 17u64)
+        for _ in 0u64..d_lim { max_mag = max_mag * 10 }
+        max_mag -= 1
+
+        let col = ColumnVector.with_capacity(.Varchar, rows)
+        let expected_texts: Vec<Option<str>> = Vec.with_capacity(rows)
+        for _ in 0u64..rows {
+            if t.pick(4u64) == 0u64 {
+                col.push_null()
+                expected_texts.push(.None)
+            } else {
+                let raw_v = t.int_span(-max_mag, max_mag)
+                let hi: i64 = if raw_v < 0 { -1i64 } else { 0i64 }
+                let lo: u64 = raw_v.to_u64()
+                let txt = match (try format_decimal128_checked(lo, hi, prec, scale)) {
+                    .Ok(s) => move s
+                    .Err(_) => return false
+                }
+                col.push_str(txt.clone())
+                expected_texts.push(.Some(move txt))
+            }
+        }
+
+        let dec_field = arrow.Field.new("d", arrow.DataType.Decimal128 { precision: prec, scale }, true)
+        let aschema = arrow.Schema.new([move dec_field])
+        let batch = RowBatch.from_columns([move col])
+        let encoded = match (try encode_arrow_stream_typed(aschema, [move batch], codec)) {
+            .Ok(bs) => move bs
+            .Err(_) => return false
+        }
+        let dec_res = match (try decode_arrow_batches_strict(encoded.view_of())) {
+            .Ok(v) => move v
+            .Err(_) => return false
+        }
+        let (out_sc, out_bs) = move dec_res
+        if out_sc.num_fields() != 1u64 || out_bs.len() != 1u64 { return false }
+        let want_dt = arrow.DataType.Decimal128 { precision: prec, scale }
+        if out_sc.fields[0u64].data_type != want_dt {
+            return false
+        }
+        let arr = out_bs[0u64].column(0u64).to_owned()
+        let .Primitive(pa) = move arr else { return false }
+        if pa.len() != rows { return false }
+        for r in 0u64..rows {
+            match expected_texts[r] {
+                .None => if pa.is_valid(r) { return false }
+                .Some(exp_s) => {
+                    if !pa.is_valid(r) { return false }
+                    let (lo, hi) = pa.decimal128_at(r)
+                    let got_s = match (try format_decimal128_checked(lo, hi, prec, scale)) {
+                        .Ok(s) => move s
+                        .Err(_) => return false
+                    }
+                    if got_s != exp_s { return false }
+                }
+            }
+        }
+        true
+    }
+}
+
+test "pbt arrow ipc month_day_nano interval roundtrip" {
+    verify.property(name: "cw_interval_mdn_rt", seed: 0x4357_0103u64, trials: 120u64) { mut t =>
+        let rows = t.uint_span(1u64, 66u64)
+        let codec = cw_draw_codec(mut t)
+
+        let col = ColumnVector.with_capacity(.Varchar, rows)
+        let expected: Vec<Option<str>> = Vec.with_capacity(rows)
+        for _ in 0u64..rows {
+            if t.pick(4u64) == 0u64 {
+                col.push_null()
+                expected.push(.None)
+            } else {
+                let mo = t.int_span(-1200i64, 1200i64)
+                let dy = t.int_span(-3650i64, 3650i64)
+                let us = t.int_span(-86_400_000_000i64, 86_400_000_000i64)
+                let canon = format_mdn_interval(mo, dy, us)
+                col.push_str(canon.clone())
+                expected.push(.Some(move canon))
+            }
+        }
+
+        let aschema = arrow.Schema.new([new_interval_mdn_field("iv", true)])
+        let batch = RowBatch.from_columns([move col])
+        let encoded = match (try encode_arrow_stream_typed(aschema, [move batch], codec)) {
+            .Ok(bs) => move bs
+            .Err(_) => return false
+        }
+        let decoded = match (try decode_arrow_stream_with_schema(encoded.view_of())) {
+            .Ok(v) => move v
+            .Err(_) => return false
+        }
+        let (out_as, _, out_bs) = move decoded
+        if out_as.num_fields() != 1u64 || field_interval_kind(out_as.fields[0u64]) != .Some(CW_INTERNAL_INTERVAL_MDN) {
+            return false
+        }
+        if out_bs.len() != 1u64 || out_bs[0u64].row_count != rows { return false }
+        for r in 0u64..rows {
+            let v = out_bs[0u64].get_value(0u64, r)
+            match expected[r] {
+                .None => if !v.is_null() { return false }
+                .Some(s) => if !v.equals(.Varchar(s.clone())) { return false }
+            }
+        }
+        true
+    }
+}
+
+test "pbt arrow ipc nested list struct and map roundtrip" {
+    verify.property(name: "cw_nested_list_struct_map_rt", seed: 0x4357_0104u64, trials: 100u64) { mut t =>
+        let rows = t.uint_span(1u64, 40u64)
+        let codec = cw_draw_codec(mut t)
+        let keys_sorted = t.bool()
+
+        let schema = Schema.new([
+            ColumnSpec.with_logical("lst", .List { item: Box.new(.Int32) }, true),
+            ColumnSpec.with_logical(
+                "st",
+                .Struct { fields: [StructField { name: "id", ty: .Int32 }, StructField { name: "ok", ty: .Bool }] },
+                true,
+            ),
+            ColumnSpec.with_logical(
+                "mp",
+                .Map { key: Box.new(.Utf8), value: Box.new(.Int64), keys_sorted },
+                true,
+            ),
+        ])
+
+        let c_lst = ColumnVector.with_capacity(.Varchar, rows)
+        let c_st = ColumnVector.with_capacity(.Varchar, rows)
+        let c_mp = ColumnVector.with_capacity(.Varchar, rows)
+        let exp_lst: Vec<Option<str>> = Vec.with_capacity(rows)
+        let exp_st: Vec<Option<str>> = Vec.with_capacity(rows)
+        let exp_mp: Vec<Option<str>> = Vec.with_capacity(rows)
+
+        for _ in 0u64..rows {
+            if t.pick(4u64) == 0u64 {
+                c_lst.push_null()
+                exp_lst.push(.None)
+            } else {
+                let k = t.uint_span(0u64, 5u64)
+                let parts: Vec<str> = Vec.with_capacity(k)
+                for _ in 0u64..k {
+                    if t.pick(5u64) == 0u64 {
+                        parts.push("null")
+                    } else {
+                        parts.push("${t.int_span(-1000i64, 1000i64)}")
+                    }
+                }
+                let s = "[${std.text.join(parts, ",")}]"
+                c_lst.push_str(s.clone())
+                exp_lst.push(.Some(move s))
+            }
+
+            if t.pick(4u64) == 0u64 {
+                c_st.push_null()
+                exp_st.push(.None)
+            } else {
+                let idv = t.int_span(-1000i64, 1000i64)
+                let okv = if t.bool() { "true" } else { "false" }
+                let s = "{\"id\":$idv,\"ok\":$okv}"
+                c_st.push_str(s.clone())
+                exp_st.push(.Some(move s))
+            }
+
+            if t.pick(4u64) == 0u64 {
+                c_mp.push_null()
+                exp_mp.push(.None)
+            } else {
+                let k = t.uint_span(0u64, 3u64)
+                let parts: Vec<str> = Vec.with_capacity(k)
+                for j in 0u64..k {
+                    let v = t.int_span(-500i64, 500i64)
+                    parts.push("\"k$j\":$v")
+                }
+                let s = "{${std.text.join(parts, ",")}}"
+                c_mp.push_str(s.clone())
+                exp_mp.push(.Some(move s))
+            }
+        }
+
+        let batch = RowBatch.from_columns([move c_lst, move c_st, move c_mp])
+        let encoded = match (try encode_arrow_stream(schema, [move batch], codec)) {
+            .Ok(bs) => move bs
+            .Err(_) => return false
+        }
+        let decoded = match (try decode_arrow_stream_with_schema(encoded.view_of())) {
+            .Ok(v) => move v
+            .Err(_) => return false
+        }
+        let (out_as, _, out_bs) = move decoded
+        if out_as.num_fields() != 3u64 || out_bs.len() != 1u64 { return false }
+        if !(out_as.fields[0u64].data_type is .List { .. }) { return false }
+        if !(out_as.fields[1u64].data_type is .Struct { .. }) { return false }
+        if field_map_keys_sorted(out_as.fields[2u64]) != .Some(keys_sorted) { return false }
+
+        let b0 = out_bs[0u64]
+        for r in 0u64..rows {
+            match exp_lst[r] {
+                .None => if !b0.get_value(0u64, r).is_null() { return false }
+                .Some(s) => if !b0.get_value(0u64, r).equals(.Varchar(s.clone())) { return false }
+            }
+            match exp_st[r] {
+                .None => if !b0.get_value(1u64, r).is_null() { return false }
+                .Some(s) => if !b0.get_value(1u64, r).equals(.Varchar(s.clone())) { return false }
+            }
+            match exp_mp[r] {
+                .None => if !b0.get_value(2u64, r).is_null() { return false }
+                .Some(s) => if !b0.get_value(2u64, r).equals(.Varchar(s.clone())) { return false }
+            }
+        }
+        true
+    }
+}
+
+test "pbt sql parameter binding and like matcher invariants" {
+    verify.property(name: "cw_bind_and_like", seed: 0x4357_0105u64, trials: 200u64) { mut t =>
+        // 1. Parameter placeholders inside single-quoted literals and comments are NEVER touched
+        let v = t.int_span(-10000i64, 10000i64)
+        let raw_s = t.ascii(20u64)
+        let quoted = sql_quote_string(raw_s)
+        let sql = "SELECT '?' AS lit, ? AS p1, /* ? */ $$2 AS p2 -- ?\n"
+        let bound = match (try bind_sql_parameters(sql, .Positional(["$v", quoted.clone()]))) {
+            .Ok(s) => move s
+            .Err(_) => return false
+        }
+        if !bound.contains("'?'") || !bound.contains("/* ? */") || !bound.contains("-- ?") {
+            return false
+        }
+        if !bound.contains("$v AS p1") || !bound.contains("$quoted AS p2") {
+            return false
+        }
+
+        // 2. sql_like_match reflexivity with escaped metacharacters + `%` wildcard invariant
+        let text = t.ascii(20u64)
+        if !sql_like_match("%", text) { return false }
+        let esc = std.bytes.Bytes.with_capacity(text.len() * 2u64)
+        let tb: [u8] = text
+        for i in 0..tb.len() {
+            let c = tb[i]
+            if c == '%' || c == '_' || c == '\\' {
+                esc.push_byte('\\')
+            }
+            esc.push_byte(c)
+        }
+        let pat = esc.to_str() ?? ""
+        sql_like_match(pat, text)
+    }
+}
+
+test "pbt fuzz safety arbitrary and mutated arrow ipc streams never trap" {
+    // Build a valid seed Arrow stream with Interval + Map + List + Decimal128 to mutate!
+    let seed_schema = Schema.new([
+        ColumnSpec.with_logical("i", .Int32, true),
+        ColumnSpec.with_logical("d", .Decimal128 { precision: 10u8, scale: 2i8 }, true),
+        ColumnSpec.with_logical("iv", .IntervalMdn, true),
+        ColumnSpec.with_logical("m", .Map { key: Box.new(.Utf8), value: Box.new(.Int32), keys_sorted: false }, true),
+    ])
+    let seed_batch = RowBatch.from_rows(
+        seed_schema.columns.view_of(),
+        [[.Int64(1), .Float64(12.34), .Varchar("1 day"), .Varchar("{\"a\":1}")]],
+    )
+    let seed_stream = (try encode_arrow_stream(seed_schema, [move seed_batch], "zstd")).ok() ?? []
+
+    verify.property(name: "cw_fuzz_arrow_ipc", seed: 0x4357_0106u64, trials: 250u64) { mut t =>
+        let payload: Vec<u8> = match t.pick(4u64) {
+            0u64 => t.bytes(256u64)
+            1u64 => {
+                // Truncate a valid stream at an arbitrary offset
+                let cut = t.uint_span(0u64, seed_stream.len())
+                seed_stream.slice(0u64, cut)
+            }
+            2u64 => {
+                // Flip 1..4 random bytes in a valid stream
+                let mutated = seed_stream.clone()
+                if !mutated.is_empty() {
+                    let flips = t.uint_span(1u64, 4u64)
+                    for _ in 0u64..flips {
+                        let idx = t.pick(mutated.len())
+                        mutated[idx] = mutated[idx] ^ t.uint_span(1u64, 255u64).to_u8()
+                    }
+                }
+                move mutated
+            }
+            _ => {
+                // Valid continuation prefix followed by garbage
+                let out = std.bytes.Bytes.with_capacity(128u64)
+                out.push_u32_le(0xFFFF_FFFFu32)
+                let junk = t.bytes(120u64)
+                out.push_bytes(junk.view_of())
+                std.bytes.Bytes.into_vec(move out)
+            }
+        }
+        let r1 = try decode_arrow_batches_strict(payload.view_of())
+        let r2 = try decode_arrow_stream_with_schema(payload.view_of())
+        // Both must terminate cleanly without trapping!
+        (r1.is_ok() || r1.is_err()) && (r2.is_ok() || r2.is_err())
+    }
+}
+
+test "pbt fuzz safety chargewire http server handle never traps" {
+    let mem = MemoryBackendHandle.new()
+    defer MemoryBackendHandle.release(move mem)
+    let cfg = test_config()
+    cfg.no_auth = true
+    let srv = Server.new(cfg)
+
+    provide {
+        SqlBackend.Memory(move mem.inner.share()),
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+    } {
+        let sid = create_session(mut srv, "", "{}")
+        let paths: Vec<str> = [
+            "/chargewire",
+            "/chargewire/v1/health",
+            "/chargewire/v1/auth/token",
+            "/chargewire/v1/sessions",
+            "/chargewire/v1/sessions/$sid",
+            "/chargewire/v1/sessions/$sid/statements",
+            "/chargewire/v1/sessions/$sid/prepared",
+            "/chargewire/v1/sessions/$sid/ingest",
+            "/chargewire/v1/sessions/$sid/ingests",
+            "/chargewire/v1/sessions/$sid/commit",
+            "/chargewire/v1/sessions/$sid/rollback",
+            "/chargewire/v1/sessions/$sid/cancel",
+            "/chargewire/v1/sessions/$sid/metadata/tables",
+            "/chargewire/v1/sessions/$sid/metadata/type-info",
+            "/chargewire/v1/sessions/$sid/metadata/exported-keys",
+        ]
+        let methods: Vec<str> = ["GET", "POST", "PATCH", "DELETE", "OPTIONS", "PUT"]
+
+        verify.property(name: "cw_fuzz_http_handle", seed: 0x4357_0107u64, trials: 200u64) { mut t =>
+            let method = methods[t.pick(methods.len())].clone()
+            let path = if t.pick(5u64) == 0u64 {
+                "/${t.ascii(48u64)}"
+            } else {
+                paths[t.pick(paths.len())].clone()
+            }
+            let query = t.ascii(40u64)
+            let hdrs: Vec<(str, str)> = []
+            if t.bool() {
+                hdrs.push(("Content-Type", if t.bool() { MEDIA_JSON } else { MEDIA_ARROW }))
+            }
+            if t.bool() {
+                hdrs.push(("Chargewire-Query-Tag", t.ascii(32u64)))
+            }
+            if t.bool() {
+                hdrs.push(("Chargewire-IPC-Compression", t.ascii(20u64)))
+            }
+            if t.bool() {
+                hdrs.push(("Chargewire-Result-Partitions", t.ascii(8u64)))
+            }
+            if t.bool() {
+                hdrs.push(("Prefer", t.ascii(24u64)))
+            }
+            let body = t.bytes(160u64)
+            let resp = srv.handle(HttpRequest {
+                method: move method
+                path: move path
+                query: move query
+                headers: move hdrs
+                body: move body
+            })
+            if resp.status < 200u16 || resp.status >= 600u16 { return false }
+            let has_nosniff = resp_header(resp, "X-Content-Type-Options") == .Some("nosniff")
+            let rid = resp_header(resp, "Chargewire-Request-Id") ?? ""
+            has_nosniff && rid.starts_with("r_") && rid.len() == 34u64
+        }
+    }
+}
