@@ -6,7 +6,7 @@ Part of the [`adonm/blood-sql`](../../README.md) monorepo.
 
 ## Installation
 
-Add `sqlparser` to your Blood package (targets Blood `v0.0.21`):
+Add `sqlparser` to your Blood package (targets Blood `v0.0.24`):
 
 ```sh
 blood pkg add --name sqlparser --path pkg/sqlparser github:adonm/blood-sql@v0.1.0
