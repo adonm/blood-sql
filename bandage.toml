@@ -1,0 +1,8 @@
+# Independent sibling library packages (no inter-package dependencies).
+public_packages = ["chargewire", "quack_wire", "sqlparser"]
+
+[rules]
+new-access = "warn"
+untested-change = "warn"
+unused-variant = "warn"
+missing-suppression-reason = "warn"
