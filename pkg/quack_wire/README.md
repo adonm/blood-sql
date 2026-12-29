@@ -6,7 +6,7 @@ Part of the [`adonm/blood-sql`](../../README.md) monorepo.
 
 ## Installation
 
-Add `quack_wire` to your Blood package (targets Blood `v0.0.25`):
+Add `quack_wire` to your Blood package (targets Blood `v0.0.26`):
 
 ```sh
 blood pkg add --name quack_wire --path pkg/quack_wire github:adonm/blood-sql@v0.1.0

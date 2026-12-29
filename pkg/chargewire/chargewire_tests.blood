@@ -799,9 +799,9 @@ test "chargewire single and partitioned bulk ingest with name binding and strict
 
         // Sub-microsecond Duration(Nanosecond) -> 415 unsupported_arrow_type
         let ns_schema = arrow.Schema.new([arrow.Field.new("d", arrow.DataType.Duration { unit: arrow.TimeUnit.Nanosecond }, true)])
-        let ns_b = arrow.Int64Builder.with_capacity(1u64)
+        let ns_b = arrow.PrimitiveBuilder.with_capacity<i64>(1u64)
         ns_b.append(1_500_000_123)
-        let ns_arr = (try arrow.Int64Builder.finish_as(move ns_b, arrow.DataType.Duration { unit: arrow.TimeUnit.Nanosecond })).ok() ?? arrow.Array.Null(arrow.NullArray.new(1u64))
+        let ns_arr = (try arrow.PrimitiveBuilder.finish_as(move ns_b, arrow.DataType.Duration { unit: arrow.TimeUnit.Nanosecond })).ok() ?? arrow.Array.Null(arrow.NullArray.new(1u64))
         if (try arrow.RecordBatch.new(ns_schema.clone(), [move ns_arr])).ok() is .Some(nb) {
             let ns_stream = (try encode_arrow_batches(ns_schema, [move nb], "none")).ok() ?? []
             assert_problem(
