@@ -3,20 +3,52 @@ namespace pg_server
 const PG_TLS_SEAL_CHUNK: u64 = 16384u64
 const PG_TX_COMPACT_THRESHOLD: u64 = 65536u64
 
+@derive(Copy)
+priv struct LocalRng {
+    state: u64,
+}
+
+priv fn local_rng_new(seed: u64) -> LocalRng {
+    let s = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
+    LocalRng { state: s }
+}
+
+@overflow(wrap)
+priv fn local_rng_next_u64(mut rng: LocalRng) -> u64 {
+    rng.state = rng.state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = rng.state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn local_rng_next_bytes(mut rng: LocalRng, len: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(len, 0u8)
+    let i: u64 = 0u64
+    while i < len {
+        let v = local_rng_next_u64(mut rng)
+        let j: u64 = 0u64
+        while j < 8u64 && i < len {
+            out[i] = ((v >> (j * 8u64)) & 0xFFu64).to_u8()
+            i += 1u64
+            j += 1u64
+        }
+    }
+    out
+}
+
 /// Linear PostgreSQL v3 wire-protocol server ready to run inside a structured scope/fork task
 /// with cooperative CancelSource shutdown.
 pub linear struct BoundPgServer {
     priv bind_ip: u32,
     priv ca: CaBundle,
     priv seed: u64,
-    priv iam_creds: Map<str, str>,
 }
 
-/// Creates a BoundPgServer backed by ca and optional IAM credentials used to validate RDS tokens.
+/// Creates a BoundPgServer backed by `ca`.
 pub fn BoundPgServer.new(
     bind_host: str,
     ca: CaBundle,
-    iam_creds: Map<str, str> = Map.new(),
 ) -> BoundPgServer needs { std.sys.Clock } {
     let bind_ip = parse_bind_ipv4(bind_host)
     let seed = (std.sys.Clock.wall().ns.to_u64()) ^ 0x5047_5351_4C5F_544Cu64
@@ -24,13 +56,12 @@ pub fn BoundPgServer.new(
         bind_ip,
         ca: ca.clone(),
         seed,
-        iam_creds: iam_creds.clone(),
     }
 }
 
 /// Releases a BoundPgServer without starting it.
 pub fn BoundPgServer.close(move s: BoundPgServer) {
-    let BoundPgServer { bind_ip: _, ca: _, seed: _, iam_creds: _ } = move s
+    let BoundPgServer { bind_ip: _, ca: _, seed: _ } = move s
 }
 
 priv fn parse_octet(s: str) -> Option<u8> {
@@ -107,17 +138,15 @@ priv linear struct PgServerState {
     priv next_token: u64,
     priv next_pid: u32,
     priv rng: LocalRng,
-    priv iam_creds: Map<str, str>,
 }
 
-priv fn PgServerState.new(seed: u64, iam_creds: Map<str, str>) -> PgServerState {
+priv fn PgServerState.new(seed: u64) -> PgServerState {
     PgServerState {
         listeners: Vec.new_linear<BoundPgListener>(),
         conns: Vec.new_linear<PgClientConn>(),
         next_token: 100u64,
         next_pid: 1001u32,
         rng: local_rng_new(seed),
-        iam_creds: iam_creds.clone(),
     }
 }
 
@@ -558,7 +587,6 @@ priv fn pg_step_session_data(
     mut sess: tls.Session,
     mut c: PgClientConn,
     now_ms: i64,
-    iam_creds: Map<str, str>,
 ) -> Option<pg_wire.PgProxyConnectRequest> needs { pg_wire.PgBackend, std.sys.Net } {
     let plain_in = std.bytes.Bytes.new()
     loop {
@@ -591,7 +619,7 @@ priv fn pg_step_session_data(
             c.should_close = true
             return .None
         }
-        let step = c.pg.process_bytes(plain_in.view_of(), iam_creds, now_ms)
+        let step = c.pg.process_bytes(plain_in.view_of(), now_ms)
         if !step.out_bytes.is_empty() {
             if !pg_seal_and_queue(mut sess, step.out_bytes, mut c.tx_buf) {
                 c.should_close = true
@@ -612,7 +640,6 @@ priv fn pg_maybe_promote_pending_tls(
     now_ms: i64,
     mut poller: std.sys.Poller,
     mut next_token: u64,
-    iam_creds: Map<str, str>,
 ) needs { pg_wire.PgBackend, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if !(c.tls_state is .PendingTlsUpgrade) {
         return
@@ -643,7 +670,7 @@ priv fn pg_maybe_promote_pending_tls(
                 pg_set_tls_state(mut c, PgTlsState.Handshaking(move next_hs))
             },
             .Established { session, peer: _ } => {
-                let relay_opt = pg_step_session_data(mut session, mut c, now_ms, iam_creds)
+                let relay_opt = pg_step_session_data(mut session, mut c, now_ms)
                 pg_set_tls_state(mut c, PgTlsState.Tls(move session))
                 if relay_opt is .Some(req) {
                     pg_complete_relay_connect(mut c, req, mut poller, mut next_token, mut rng)
@@ -664,7 +691,6 @@ priv fn pg_handle_conn_bytes(
     now_ms: i64,
     mut poller: std.sys.Poller,
     mut next_token: u64,
-    iam_creds: Map<str, str>,
 ) needs { pg_wire.PgBackend, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let cur_tls = std.mem.replace(mut c.tls_state, PgTlsState.Plain)
     match move cur_tls {
@@ -676,7 +702,7 @@ priv fn pg_handle_conn_bytes(
                 c.should_close = true
                 return
             }
-            let step = c.pg.process_bytes(incoming, iam_creds, now_ms)
+            let step = c.pg.process_bytes(incoming, now_ms)
             if !step.out_bytes.is_empty() {
                 pg_append_bytes(mut c.tx_buf, step.out_bytes)
             }
@@ -685,7 +711,7 @@ priv fn pg_handle_conn_bytes(
             }
             if step.upgrade_tls {
                 pg_set_tls_state(mut c, PgTlsState.PendingTlsUpgrade)
-                pg_maybe_promote_pending_tls(mut c, tls_srv, mut rng, now_ms, mut poller, mut next_token, iam_creds)
+                pg_maybe_promote_pending_tls(mut c, tls_srv, mut rng, now_ms, mut poller, mut next_token)
             } else if step.relay_connect is .Some(req) {
                 pg_complete_relay_connect(mut c, req, mut poller, mut next_token, mut rng)
             }
@@ -693,14 +719,14 @@ priv fn pg_handle_conn_bytes(
         .PendingTlsUpgrade => {
             pg_append_bytes(mut c.tls_rx, incoming)
             pg_set_tls_state(mut c, PgTlsState.PendingTlsUpgrade)
-            pg_maybe_promote_pending_tls(mut c, tls_srv, mut rng, now_ms, mut poller, mut next_token, iam_creds)
+            pg_maybe_promote_pending_tls(mut c, tls_srv, mut rng, now_ms, mut poller, mut next_token)
         },
         .Handshaking(hs) => {
-            pg_step_handshaking(mut c, move hs, incoming, mut rng, now_ms, mut poller, mut next_token, iam_creds)
+            pg_step_handshaking(mut c, move hs, incoming, mut rng, now_ms, mut poller, mut next_token)
         },
         .Tls(session) => {
             pg_append_bytes(mut c.tls_rx, incoming)
-            let relay_opt = pg_step_session_data(mut session, mut c, now_ms, iam_creds)
+            let relay_opt = pg_step_session_data(mut session, mut c, now_ms)
             pg_set_tls_state(mut c, PgTlsState.Tls(move session))
             if relay_opt is .Some(req) {
                 pg_complete_relay_connect(mut c, req, mut poller, mut next_token, mut rng)
@@ -717,7 +743,6 @@ priv fn pg_step_handshaking(
     now_ms: i64,
     mut poller: std.sys.Poller,
     mut next_token: u64,
-    iam_creds: Map<str, str>,
 ) needs { pg_wire.PgBackend, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     pg_append_bytes(mut c.tls_rx, incoming)
     let step_res: Result<tls.ServerProgress, tls.Error> = try hs.step(mut c.tls_rx, mut c.tls_tx)
@@ -748,7 +773,7 @@ priv fn pg_step_handshaking(
                     },
                 }
             }
-            let relay_opt = pg_step_session_data(mut session, mut c, now_ms, iam_creds)
+            let relay_opt = pg_step_session_data(mut session, mut c, now_ms)
             pg_set_tls_state(mut c, PgTlsState.Tls(move session))
             if relay_opt is .Some(req) {
                 pg_complete_relay_connect(mut c, req, mut poller, mut next_token, mut rng)
@@ -849,7 +874,7 @@ priv fn pg_flush_all_and_gc(
     old.drain_with { move c =>
         let ok = pg_flush_fd_tx(c.fd, mut c.tx_buf, mut c.tx_off)
         if ok && (c.tls_state is .PendingTlsUpgrade) {
-            pg_maybe_promote_pending_tls(mut c, tls_srv, mut st.rng, now_ms, mut poller, mut st.next_token, st.iam_creds.clone())
+            pg_maybe_promote_pending_tls(mut c, tls_srv, mut st.rng, now_ms, mut poller, mut st.next_token)
             ok = pg_flush_fd_tx(c.fd, mut c.tx_buf, mut c.tx_off)
         }
         if ok {
@@ -950,7 +975,6 @@ priv fn pg_handle_client_event(
                         now_ms,
                         mut poller,
                         mut st.next_token,
-                        st.iam_creds.clone(),
                     )
                     if st.conns[cur_idx].should_close {
                         break
@@ -979,7 +1003,7 @@ pub fn BoundPgServer.run(
     move srv: BoundPgServer,
     cancel: std.tasks.CancelSource,
 ) needs { pg_wire.PgBackend, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let BoundPgServer { bind_ip, ca, seed, iam_creds } = move srv
+    let BoundPgServer { bind_ip, ca, seed } = move srv
 
     let tls_srv_res: Result<tls.TlsServer, CaError> = try build_tls_server(ca)
     let tls_srv = match move tls_srv_res {
@@ -994,7 +1018,7 @@ pub fn BoundPgServer.run(
         .Err(_) => return,
     }
 
-    let st = PgServerState.new(seed, iam_creds)
+    let st = PgServerState.new(seed)
     let events: Vec<std.sys.PollEvent> = []
     let cancel_tok = cancel.token()
 

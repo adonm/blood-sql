@@ -1,8 +1,7 @@
-/// Focused tests for PostgreSQL v3 wire codec/state machine, IAM auth, and the Memory backend.
+/// Focused tests for PostgreSQL v3 wire codec/state machine, pluggable auth, and the Memory backend.
 namespace pg_wire
 
 const TEST_NOW_MS: i64 = 1_767_052_800_000i64
-const TEST_AMZ_DATE: str = "20251230T000000Z"
 
 priv fn test_listener(port: u16 = 5432u16) -> PgListenerConfig {
     PgListenerConfig {
@@ -13,19 +12,10 @@ priv fn test_listener(port: u16 = 5432u16) -> PgListenerConfig {
         engine: "postgres",
         master_user: "admin",
         master_password: "secret-pass",
-        iam_enabled: false,
         force_ssl: false,
         logical_replication: false,
         is_reader: false,
-        aws_region: "us-east-1",
-        account_id: "000000000000",
     }
-}
-
-priv fn test_iam_creds() -> Map<str, str> {
-    let m: Map<str, str> = Map.new()
-    m.insert("test", "test")
-    m
 }
 
 priv fn build_pg_ssl_request() -> Vec<u8> {
@@ -213,47 +203,8 @@ priv fn auth_ready(
     password: str,
     replication: str = "",
 ) -> PgStepResult needs { PgBackend } {
-    let _ = conn.process_bytes(build_pg_startup(user, database, replication), test_iam_creds(), TEST_NOW_MS)
-    conn.process_bytes(build_pg_password(password), test_iam_creds(), TEST_NOW_MS)
-}
-
-priv fn signed_token(host: str, port: u16, user: str, unsigned: bool = false) -> str {
-    sign_rds_iam_token(RdsIamTokenSpec {
-        host: host.clone(),
-        port,
-        db_user: user.clone(),
-        aws_region: "us-east-1",
-        access_key_id: "test",
-        secret_access_key: "test",
-        amz_date: TEST_AMZ_DATE,
-        expires_seconds: 900i64,
-        unsigned_payload: unsigned,
-    })
-}
-
-test "IAM token signing and validation" {
-    let token = signed_token("127.0.0.1", 5432u16, "iam_user")
-    assert token.starts_with("127.0.0.1:5432/?")
-    assert token.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256")
-    let creds = test_iam_creds()
-    let hosts: Vec<str> = ["127.0.0.1", "localhost"]
-    assert validate_rds_iam_token(token, "iam_user", 5432u16, hosts, "us-east-1", creds, TEST_NOW_MS) is .Ok(_)
-    let unsigned_token = signed_token("localhost", 5432u16, "iam_user", true)
-    assert validate_rds_iam_token(unsigned_token, "iam_user", 5432u16, hosts, "us-east-1", creds, TEST_NOW_MS) is .Ok(_)
-    assert validate_rds_iam_token(token, "iam_user", 5433u16, hosts, "us-east-1", creds, TEST_NOW_MS) is .Err(_)
-    assert validate_rds_iam_token(token, "other_user", 5432u16, hosts, "us-east-1", creds, TEST_NOW_MS) is .Err(_)
-    assert validate_rds_iam_token(token, "iam_user", 5432u16, hosts, "eu-west-1", creds, TEST_NOW_MS) is .Err(_)
-    assert validate_rds_iam_token(token, "iam_user", 5432u16, hosts, "us-east-1", creds, TEST_NOW_MS + 1_000_000i64) is .Err(_)
-    let empty_creds: Map<str, str> = Map.new()
-    assert validate_rds_iam_token(token, "iam_user", 5432u16, hosts, "us-east-1", empty_creds, TEST_NOW_MS) is .Err(_)
-
-    let bad_host_token = signed_token("evil.example.com", 5432u16, "iam_user")
-    assert validate_rds_iam_token(bad_host_token, "iam_user", 5432u16, hosts, "us-east-1", creds, TEST_NOW_MS) is .Err(_)
-
-    let last_idx = token.len() - 1u64
-    let replacement = if token.byte(last_idx) == '0' { "1" } else { "0" }
-    let tampered = "${token[0u64..last_idx]}${replacement}"
-    assert validate_rds_iam_token(tampered, "iam_user", 5432u16, hosts, "us-east-1", creds, TEST_NOW_MS) is .Err(_)
+    let _ = conn.process_bytes(build_pg_startup(user, database, replication), TEST_NOW_MS)
+    conn.process_bytes(build_pg_password(password), TEST_NOW_MS)
 }
 
 test "startup auth ssl force_ssl and cancel request" {
@@ -261,18 +212,17 @@ test "startup auth ssl force_ssl and cancel request" {
     defer MemoryPgBackendHandle.release(move mem)
     let listener = test_listener()
     mem.set_listener(listener)
-    let creds = test_iam_creds()
 
     provide { PgBackend.Memory(move mem.inner.share()) } {
         // Cleartext password exchange.
         let c1 = PgConnState.new(listener)
-        let s1 = c1.process_bytes(build_pg_startup("admin", "appdb"), creds, TEST_NOW_MS)
+        let s1 = c1.process_bytes(build_pg_startup("admin", "appdb"), TEST_NOW_MS)
         assert !s1.close_conn
         assert c1.phase == .AwaitingPassword
         let m1 = parse_pg_wire_messages(s1.out_bytes)
         assert m1.len() == 1u64 && m1[0].0 == 'R'
         assert s1.out_bytes[5] == 0u8 && s1.out_bytes[6] == 0u8 && s1.out_bytes[7] == 0u8 && s1.out_bytes[8] == 3u8
-        let s2 = c1.process_bytes(build_pg_password("secret-pass"), creds, TEST_NOW_MS)
+        let s2 = c1.process_bytes(build_pg_password("secret-pass"), TEST_NOW_MS)
         assert !s2.close_conn && c1.phase == .Ready
         let m2 = parse_pg_wire_messages(s2.out_bytes)
         let saw_auth_ok = false
@@ -287,15 +237,15 @@ test "startup auth ssl force_ssl and cancel request" {
 
         // Wrong password is rejected with 28P01.
         let c_bad = PgConnState.new(listener)
-        let _ = c_bad.process_bytes(build_pg_startup("admin", "appdb"), creds, TEST_NOW_MS)
-        let bad = c_bad.process_bytes(build_pg_password("wrong"), creds, TEST_NOW_MS)
+        let _ = c_bad.process_bytes(build_pg_startup("admin", "appdb"), TEST_NOW_MS)
+        let bad = c_bad.process_bytes(build_pg_password("wrong"), TEST_NOW_MS)
         assert bad.close_conn
         assert std.text.from_utf8_lossy(bad.out_bytes).contains("28P01")
         assert bad.out_bytes == build_pg_error_frame("FATAL", "28P01", "password authentication failed for user \"admin\"")
 
         // SSLRequest returns 'S' and sets upgrade_tls; startup then succeeds.
         let c_ssl = PgConnState.new(listener)
-        let ssl = c_ssl.process_bytes(build_pg_ssl_request(), creds, TEST_NOW_MS)
+        let ssl = c_ssl.process_bytes(build_pg_ssl_request(), TEST_NOW_MS)
         assert ssl.upgrade_tls && ssl.out_bytes.len() == 1u64 && ssl.out_bytes[0] == 'S'
         assert c_ssl.is_tls
         let ssl_done = auth_ready(mut c_ssl, "admin", "appdb", "secret-pass")
@@ -303,7 +253,7 @@ test "startup auth ssl force_ssl and cancel request" {
 
         // CancelRequest closes cleanly without output.
         let c_cancel = PgConnState.new(listener)
-        let cancel = c_cancel.process_bytes(build_pg_cancel_request(1001u32, 99u32), creds, TEST_NOW_MS)
+        let cancel = c_cancel.process_bytes(build_pg_cancel_request(1001u32, 99u32), TEST_NOW_MS)
         assert cancel.close_conn && cancel.out_bytes.is_empty()
 
         // Unknown protocol version gets FATAL 0A000.
@@ -311,7 +261,7 @@ test "startup auth ssl force_ssl and cancel request" {
         let proto_bytes: Vec<u8> = []
         proto_bytes.push_u32_be(8u32)
         proto_bytes.push_u32_be(131072u32)
-        let proto = c_proto.process_bytes(proto_bytes, creds, TEST_NOW_MS)
+        let proto = c_proto.process_bytes(proto_bytes, TEST_NOW_MS)
         assert proto.close_conn && std.text.from_utf8_lossy(proto.out_bytes).contains("0A000")
 
         // force_ssl rejects plaintext startup with 28000 no pg_hba.conf.
@@ -319,44 +269,31 @@ test "startup auth ssl force_ssl and cancel request" {
         ssl_listener.force_ssl = true
         mem.set_listener(ssl_listener)
         let c_plain = PgConnState.new(ssl_listener)
-        let plain = c_plain.process_bytes(build_pg_startup("admin", "appdb"), creds, TEST_NOW_MS)
+        let plain = c_plain.process_bytes(build_pg_startup("admin", "appdb"), TEST_NOW_MS)
         assert plain.close_conn
         let plain_txt = std.text.from_utf8_lossy(plain.out_bytes)
         assert plain_txt.contains("28000") && plain_txt.contains("no pg_hba.conf entry")
         let c_tls = PgConnState.new(ssl_listener)
-        let _ = c_tls.process_bytes(build_pg_ssl_request(), creds, TEST_NOW_MS)
+        let _ = c_tls.process_bytes(build_pg_ssl_request(), TEST_NOW_MS)
         let tls_auth = auth_ready(mut c_tls, "admin", "appdb", "secret-pass")
         assert !tls_auth.close_conn && c_tls.phase == .Ready
 
-        // IAM auth: valid SigV4 token allowed, plaintext rejected with PAM 28000, tampered rejected 28P01.
-        let iam_listener = listener.clone()
-        iam_listener.iam_enabled = true
-        mem.set_listener(iam_listener)
-        mem.add_iam_user("iam_user")
-        let token = signed_token("127.0.0.1", 5432u16, "iam_user")
-        let c_iam = PgConnState.new(iam_listener)
-        let iam_done = auth_ready(mut c_iam, "iam_user", "appdb", token, "database")
-        assert !iam_done.close_conn && c_iam.phase == .Ready && c_iam.wants_replication == true
+        // Custom non-master role auth and replication startup parameter handling.
+        mem.set_listener(listener)
+        mem.set_password("app_user", "app-secret")
+        let c_app = PgConnState.new(listener)
+        let app_done = auth_ready(mut c_app, "app_user", "appdb", "app-secret", "database")
+        assert !app_done.close_conn && c_app.phase == .Ready && c_app.wants_replication == true
 
-        let c_pam = PgConnState.new(iam_listener)
-        let _ = c_pam.process_bytes(build_pg_startup("iam_user", "appdb"), creds, TEST_NOW_MS)
-        let pam = c_pam.process_bytes(build_pg_password("user-pass"), creds, TEST_NOW_MS)
-        assert pam.close_conn
-        let pam_txt = std.text.from_utf8_lossy(pam.out_bytes)
-        assert pam_txt.contains("28000") && pam_txt.contains("PAM authentication failed")
-
-        let c_tamp = PgConnState.new(iam_listener)
-        let _ = c_tamp.process_bytes(build_pg_startup("iam_user", "appdb"), creds, TEST_NOW_MS)
-        let last_idx = token.len() - 1u64
-        let replacement = if token.byte(last_idx) == '0' { "1" } else { "0" }
-        let tampered = "${token[0u64..last_idx]}${replacement}"
-        let tamp = c_tamp.process_bytes(build_pg_password(tampered), creds, TEST_NOW_MS)
-        assert tamp.close_conn && std.text.from_utf8_lossy(tamp.out_bytes).contains("28P01")
+        let c_bad_app = PgConnState.new(listener)
+        let _ = c_bad_app.process_bytes(build_pg_startup("app_user", "appdb"), TEST_NOW_MS)
+        let bad_app = c_bad_app.process_bytes(build_pg_password("wrong-secret"), TEST_NOW_MS)
+        assert bad_app.close_conn && std.text.from_utf8_lossy(bad_app.out_bytes).contains("28P01")
 
         // Terminate closes the connection once authenticated.
         let c_term = PgConnState.new(listener)
         let _ = auth_ready(mut c_term, "admin", "appdb", "secret-pass")
-        let term = c_term.process_bytes(build_pg_terminate(), creds, TEST_NOW_MS)
+        let term = c_term.process_bytes(build_pg_terminate(), TEST_NOW_MS)
         assert term.close_conn && c_term.phase == .Closed
     }
 }
@@ -377,48 +314,47 @@ test "simple query rows transactions errors and identify_system" {
         returns_rows: true,
     })
     mem.set_error("SELECT boom", SqlExecError { sqlstate: "42P01", message: "relation does not exist" })
-    let creds = test_iam_creds()
 
     provide { PgBackend.Memory(move mem.inner.share()) } {
         let conn = PgConnState.new(listener)
         let ready = auth_ready(mut conn, "admin", "appdb", "secret-pass")
         assert !ready.close_conn
 
-        let q = conn.process_bytes(build_pg_query("SELECT 1"), creds, TEST_NOW_MS)
+        let q = conn.process_bytes(build_pg_query("SELECT 1"), TEST_NOW_MS)
         let msgs = parse_pg_wire_messages(q.out_bytes)
         assert msgs.len() == 4u64
         assert msgs[0].0 == 'T' && msgs[1].0 == 'D' && msgs[2].0 == 'C' && msgs[3].0 == 'Z'
         assert msgs[1].1.contains("1") && msgs[2].1.contains("SELECT 1") && msgs[3].1 == "I"
 
         // Empty query returns EmptyQueryResponse + ReadyForQuery.
-        let empty_q = conn.process_bytes(build_pg_query("   "), creds, TEST_NOW_MS)
+        let empty_q = conn.process_bytes(build_pg_query("   "), TEST_NOW_MS)
         let em = parse_pg_wire_messages(empty_q.out_bytes)
         assert em.len() == 2u64 && em[0].0 == 'I' && em[1].0 == 'Z'
 
         // Transaction state and aborted-transaction error.
-        let b = conn.process_bytes(build_pg_query("BEGIN"), creds, TEST_NOW_MS)
+        let b = conn.process_bytes(build_pg_query("BEGIN"), TEST_NOW_MS)
         let bm = parse_pg_wire_messages(b.out_bytes)
         assert bm[bm.len() - 1u64].0 == 'Z' && bm[bm.len() - 1u64].1 == "T"
         assert conn.in_tx && !conn.tx_failed
 
-        let boom = conn.process_bytes(build_pg_query("SELECT boom"), creds, TEST_NOW_MS)
+        let boom = conn.process_bytes(build_pg_query("SELECT boom"), TEST_NOW_MS)
         let boom_txt = std.text.from_utf8_lossy(boom.out_bytes)
         assert boom_txt.contains("42P01") && boom_txt.contains("relation does not exist")
         assert conn.tx_failed
         let boom_msgs = parse_pg_wire_messages(boom.out_bytes)
         assert boom_msgs[boom_msgs.len() - 1u64].1 == "E"
 
-        let blocked = conn.process_bytes(build_pg_query("SELECT 1"), creds, TEST_NOW_MS)
+        let blocked = conn.process_bytes(build_pg_query("SELECT 1"), TEST_NOW_MS)
         let blocked_txt = std.text.from_utf8_lossy(blocked.out_bytes)
         assert blocked_txt.contains("25P02")
 
-        let rb = conn.process_bytes(build_pg_query("ROLLBACK"), creds, TEST_NOW_MS)
+        let rb = conn.process_bytes(build_pg_query("ROLLBACK"), TEST_NOW_MS)
         let rbm = parse_pg_wire_messages(rb.out_bytes)
         assert rbm[rbm.len() - 1u64].1 == "I"
         assert !conn.in_tx && !conn.tx_failed
 
         // Multi-statement simple query splits and emits a CommandComplete per statement.
-        let multi = conn.process_bytes(build_pg_query("BEGIN; SELECT 1; COMMIT"), creds, TEST_NOW_MS)
+        let multi = conn.process_bytes(build_pg_query("BEGIN; SELECT 1; COMMIT"), TEST_NOW_MS)
         let mm = parse_pg_wire_messages(multi.out_bytes)
         let saw_begin = false
         let saw_select = false
@@ -431,7 +367,7 @@ test "simple query rows transactions errors and identify_system" {
         assert saw_begin && saw_select && saw_commit
 
         // IDENTIFY_SYSTEM is synthesized by the wire layer.
-        let ident = conn.process_bytes(build_pg_query("IDENTIFY_SYSTEM"), creds, TEST_NOW_MS)
+        let ident = conn.process_bytes(build_pg_query("IDENTIFY_SYSTEM"), TEST_NOW_MS)
         let im = parse_pg_wire_messages(ident.out_bytes)
         let saw_sys = false
         for m in im {
@@ -463,7 +399,6 @@ test "extended query parse bind describe execute close sync" {
         command_tag: "SELECT 1",
         returns_rows: true,
     })
-    let creds = test_iam_creds()
 
     provide { PgBackend.Memory(move mem.inner.share()) } {
         let conn = PgConnState.new(listener)
@@ -475,7 +410,7 @@ test "extended query parse bind describe execute close sync" {
         let d_msg = build_pg_describe('P', "p1")
         let e_msg = build_pg_execute("p1")
         let sync = build_pg_sync()
-        let resp = conn.process_bytes(concat_bytes([p_msg, b_msg, d_msg, e_msg, sync]), creds, TEST_NOW_MS)
+        let resp = conn.process_bytes(concat_bytes([p_msg, b_msg, d_msg, e_msg, sync]), TEST_NOW_MS)
         let msgs = parse_pg_wire_messages(resp.out_bytes)
         let saw_parse = false
         let saw_bind = false
@@ -501,9 +436,9 @@ test "extended query parse bind describe execute close sync" {
         assert conn.portals.get_cloned("p1") is .Some(_)
 
         // Describe statement emits ParameterDescription; parameterless SELECT emits RowDescription.
-        let p2 = conn.process_bytes(build_pg_parse("s2", "SELECT 1", []), creds, TEST_NOW_MS)
+        let p2 = conn.process_bytes(build_pg_parse("s2", "SELECT 1", []), TEST_NOW_MS)
         assert parse_pg_wire_messages(p2.out_bytes)[0].0 == '1'
-        let d2 = conn.process_bytes(build_pg_describe('S', "s2"), creds, TEST_NOW_MS)
+        let d2 = conn.process_bytes(build_pg_describe('S', "s2"), TEST_NOW_MS)
         let d2m = parse_pg_wire_messages(d2.out_bytes)
         let saw_param_desc = false
         let saw_no_data = false
@@ -514,13 +449,13 @@ test "extended query parse bind describe execute close sync" {
         assert saw_param_desc && saw_no_data
 
         // Describe unknown statement / portal errors.
-        let bad_bind = conn.process_bytes(build_pg_bind("px", "missing", []), creds, TEST_NOW_MS)
+        let bad_bind = conn.process_bytes(build_pg_bind("px", "missing", []), TEST_NOW_MS)
         assert std.text.from_utf8_lossy(bad_bind.out_bytes).contains("26000")
-        let bad_desc = conn.process_bytes(build_pg_describe('P', "missing"), creds, TEST_NOW_MS)
+        let bad_desc = conn.process_bytes(build_pg_describe('P', "missing"), TEST_NOW_MS)
         assert std.text.from_utf8_lossy(bad_desc.out_bytes).contains("34000")
 
         // Close statement + portal both emit CloseComplete ('3').
-        let close_resp = conn.process_bytes(concat_bytes([build_pg_close('S', "s1"), build_pg_close('P', "p1"), build_pg_sync()]), creds, TEST_NOW_MS)
+        let close_resp = conn.process_bytes(concat_bytes([build_pg_close('S', "s1"), build_pg_close('P', "p1"), build_pg_sync()]), TEST_NOW_MS)
         let cm = parse_pg_wire_messages(close_resp.out_bytes)
         let closes = 0u64
         for m in cm {
@@ -540,7 +475,6 @@ test "relay connect request emitted for backend_port listener and partial frames
     relay_listener.backend_port = 6543u16
     relay_listener.backend_host_ip = 0x7F00_0001u32
     mem.set_listener(relay_listener)
-    let creds = test_iam_creds()
 
     provide { PgBackend.Memory(move mem.inner.share()) } {
         let conn = PgConnState.new(relay_listener, 42u32, 7u32)
@@ -550,21 +484,21 @@ test "relay connect request emitted for backend_port listener and partial frames
         let seen_auth = false
         for i in 0u64..startup.len() {
             first.push(startup[i])
-            let step = conn.process_bytes([startup[i]], creds, TEST_NOW_MS)
+            let step = conn.process_bytes([startup[i]], TEST_NOW_MS)
             if !step.out_bytes.is_empty() {
                 assert parse_pg_wire_messages(step.out_bytes)[0].0 == 'R'
                 seen_auth = true
             }
         }
         assert seen_auth && conn.phase == .AwaitingPassword
-        let rel = conn.process_bytes(build_pg_password("secret-pass"), creds, TEST_NOW_MS)
+        let rel = conn.process_bytes(build_pg_password("secret-pass"), TEST_NOW_MS)
         assert conn.phase == .Relay
         let .Some(req) = rel.relay_connect else {
             assert false
             return
         }
         assert req.user == "admin" && req.password == "secret-pass" && req.database == "appdb"
-        assert req.listener.backend_port == 6543u16 && !req.is_iam_token
+        assert req.listener.backend_port == 6543u16 && req.password == "secret-pass"
         assert req.nonce_seed == (TEST_NOW_MS.to_u64() ^ 7u64)
 
         // split_sql_statements respects quotes, comments, and dollar-quotes.

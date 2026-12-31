@@ -1,20 +1,6 @@
 /// Core PostgreSQL v3 wire protocol, SQL result, listener config, and backend service types.
 namespace pg_wire
 
-/// Input specification for signing an AWS-SDK-compatible RDS IAM auth token (useful for tests/tools).
-@derive(Eq, Show)
-pub struct RdsIamTokenSpec {
-    pub host: str,
-    pub port: u16,
-    pub db_user: str,
-    pub aws_region: str,
-    pub access_key_id: str,
-    pub secret_access_key: str,
-    pub amz_date: str,
-    pub expires_seconds: i64,
-    pub unsigned_payload: bool,
-}
-
 /// Wire proxy protocol mode used by the multi-port DB TCP/TLS server for a listener.
 @derive(Copy, Eq, Show)
 pub enum DbProxyProtocol {
@@ -29,16 +15,13 @@ pub struct PgListenerConfig {
     pub port: u16,
     pub db_key: str,
     pub endpoint_host: str,
-    pub extra_hosts: Vec<str>,
-    pub engine: str,
+    pub extra_hosts: Vec<str> = [],
+    pub engine: str = "postgres",
     pub master_user: str,
     pub master_password: str,
-    pub iam_enabled: bool,
-    pub force_ssl: bool,
-    pub logical_replication: bool,
-    pub is_reader: bool,
-    pub aws_region: str,
-    pub account_id: str,
+    pub force_ssl: bool = false,
+    pub logical_replication: bool = false,
+    pub is_reader: bool = false,
     pub backend_host_ip: u32 = 0u32,
     pub backend_port: u16 = 0u16,
     pub backend_admin_user: str = "",
@@ -55,7 +38,6 @@ pub struct PgProxyConnectRequest {
     pub password: str,
     pub database: str,
     pub startup_params: Vec<(str, str)>,
-    pub is_iam_token: bool,
     pub wants_replication: bool,
     pub nonce_seed: u64,
 }
@@ -66,14 +48,19 @@ pub struct PgAuthRequest {
     pub db_key: str,
     pub user: str,
     pub password: str,
-    pub is_iam_token: bool,
+    pub now_ms: i64,
+    pub is_tls: bool,
+    pub is_relay: bool,
     pub wants_replication: bool,
 }
 
 /// Result of authenticating a PostgreSQL client connection.
+/// `RelayAllowed` lets an auth backend rewrite the backend password/user when relaying
+/// (for example after validating an external token such as IAM/OAuth).
 @derive(Eq, Show)
 pub enum PgAuthDecision {
     Allowed { effective_user: str },
+    RelayAllowed { effective_user: str, backend_password: str },
     PasswordFailed { message: str },
     PamFailed { message: str },
 }

@@ -30,7 +30,6 @@ pub fn PgConnState.new(listener: PgListenerConfig, backend_pid: u32 = 1001u32, b
 pub fn PgConnState.process_bytes(
     mut conn: PgConnState,
     incoming: [u8],
-    iam_creds: Map<str, str>,
     now_ms: i64,
 ) -> PgStepResult needs { PgBackend } {
     for i in 0u64..incoming.len() {
@@ -156,54 +155,60 @@ pub fn PgConnState.process_bytes(
             if PgBackend.get_listener(conn.listener.port) is .Some(latest) {
                 conn.listener = latest
             }
-            let is_iam = password.contains("Action=connect") && (password.contains("X-Amz-Algorithm=") || password.contains("X-Amz-Signature=") || password.contains("X-Amz-Credential="))
-            if is_iam {
-                let allowed_hosts: Vec<str> = [conn.listener.endpoint_host.clone(), "127.0.0.1", "localhost"]
-                for h in conn.listener.extra_hosts {
-                    allowed_hosts.push(h.clone())
-                }
-                let sig_res = validate_rds_iam_token(
-                    password,
-                    conn.user,
-                    conn.listener.port,
-                    allowed_hosts,
-                    conn.listener.aws_region,
-                    iam_creds,
-                    now_ms,
-                )
-                if sig_res is .Err(_) {
-                    write_pg_error(mut out, "FATAL", "28P01", "password authentication failed for user \"${conn.user}\"")
-                    conn.phase = .Closed
-                    close_conn = true
-                    break
-                }
-            }
-            if conn.listener.backend_port > 0u16 {
-                conn.phase = .Relay
-                relay_connect = .Some(PgProxyConnectRequest {
-                    listener: conn.listener.clone(),
-                    user: conn.user.clone(),
-                    password,
-                    database: conn.database.clone(),
-                    startup_params: conn.startup_params.clone(),
-                    is_iam_token: is_iam,
-                    wants_replication: conn.wants_replication,
-                    nonce_seed: now_ms.to_u64() ^ conn.backend_secret.to_u64(),
-                })
-                break
-            }
+            let is_relay = conn.listener.backend_port > 0u16
             let decision = PgBackend.check_pg_auth(
                 conn.listener,
                 PgAuthRequest {
                     db_key: conn.listener.db_key.clone(),
                     user: conn.user.clone(),
-                    password,
-                    is_iam_token: is_iam,
+                    password: password.clone(),
+                    now_ms,
+                    is_tls: conn.is_tls,
+                    is_relay,
                     wants_replication: conn.wants_replication,
                 },
             )
+            if is_relay {
+                match decision {
+                    .Allowed { effective_user } => {
+                        conn.phase = .Relay
+                        relay_connect = .Some(PgProxyConnectRequest {
+                            listener: conn.listener.clone(),
+                            user: effective_user,
+                            password,
+                            database: conn.database.clone(),
+                            startup_params: conn.startup_params.clone(),
+                            wants_replication: conn.wants_replication,
+                            nonce_seed: now_ms.to_u64() ^ conn.backend_secret.to_u64(),
+                        })
+                    },
+                    .RelayAllowed { effective_user, backend_password } => {
+                        conn.phase = .Relay
+                        relay_connect = .Some(PgProxyConnectRequest {
+                            listener: conn.listener.clone(),
+                            user: effective_user,
+                            password: backend_password,
+                            database: conn.database.clone(),
+                            startup_params: conn.startup_params.clone(),
+                            wants_replication: conn.wants_replication,
+                            nonce_seed: now_ms.to_u64() ^ conn.backend_secret.to_u64(),
+                        })
+                    },
+                    .PasswordFailed { message } => {
+                        write_pg_error(mut out, "FATAL", "28P01", message)
+                        conn.phase = .Closed
+                        close_conn = true
+                    },
+                    .PamFailed { message } => {
+                        write_pg_error(mut out, "FATAL", "28000", message)
+                        conn.phase = .Closed
+                        close_conn = true
+                    },
+                }
+                break
+            }
             match decision {
-                .Allowed { .. } => {
+                .Allowed { .. } | .RelayAllowed { .. } => {
                     // AuthenticationOk ('R', 8, 0)
                     out.push_byte('R')
                     out.push_u32_be(8u32)

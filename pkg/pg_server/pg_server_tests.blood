@@ -3,6 +3,21 @@ namespace pg_server
 
 const TEST_NOW_MS: i64 = 1_767_052_800_000i64
 
+priv fn test_local_ca(seed: u64) -> CaBundle {
+    let local = tls_ca.generate_local_ca(seed, TEST_NOW_MS) catch { _ => {
+        assert false
+        return CaBundle { ca_pem: "", identities: [] }
+    } }
+    CaBundle {
+        ca_pem: local.ca_pem,
+        identities: [
+            TlsIdentity { names: ["localhost"], chain_pem: local.leaf_chain_pem, key_pem: local.leaf_key_pem },
+            TlsIdentity { names: ["host.docker.internal"], chain_pem: local.docker_host_chain_pem, key_pem: local.docker_host_key_pem },
+            TlsIdentity { names: ["host.containers.internal"], chain_pem: local.podman_host_chain_pem, key_pem: local.podman_host_key_pem },
+        ],
+    }
+}
+
 priv fn test_listener(port: u16) -> pg_wire.PgListenerConfig {
     pg_wire.PgListenerConfig {
         port,
@@ -12,12 +27,9 @@ priv fn test_listener(port: u16) -> pg_wire.PgListenerConfig {
         engine: "postgres",
         master_user: "admin",
         master_password: "secret-pass",
-        iam_enabled: false,
         force_ssl: false,
         logical_replication: false,
         is_reader: false,
-        aws_region: "us-east-1",
-        account_id: "000000000000",
     }
 }
 
@@ -180,10 +192,7 @@ priv fn alloc_port() -> u16 needs { std.sys.Net } {
 }
 
 test "TLS bundle generation and pure helpers" {
-    let ca = generate_local_ca(0xCAFE_BABEu64, TEST_NOW_MS) catch { _ => {
-        assert false
-        return
-    } }
+    let ca = test_local_ca(0xCAFE_BABEu64)
     assert ca.ca_pem.contains("BEGIN CERTIFICATE")
     assert ca.identities.len() == 3u64
     assert ca.identities[0u64].names[0u64] == "localhost"
@@ -209,7 +218,6 @@ test "TLS bundle generation and pure helpers" {
         password: "pw",
         database: "app",
         startup_params: [("application_name", "t")],
-        is_iam_token: false,
         wants_replication: false,
         nonce_seed: 0u64,
     }
@@ -224,10 +232,7 @@ test "TLS bundle generation and pure helpers" {
 test "pg_server TCP startup auth simple query and TLS upgrade" {
     let mem = pg_wire.MemoryPgBackendHandle.new()
     defer pg_wire.MemoryPgBackendHandle.release(move mem)
-    let ca = generate_local_ca(77u64, TEST_NOW_MS) catch { _ => {
-        assert false
-        return
-    } }
+    let ca = test_local_ca(77u64)
 
     provide { std.sys.Host, std.tasks.PoolTasks, pg_wire.PgBackend.Memory(move mem.inner.share()) } {
         let port = alloc_port()
@@ -244,7 +249,7 @@ test "pg_server TCP startup auth simple query and TLS upgrade" {
             returns_rows: true,
         })
 
-        let srv = BoundPgServer.new("127.0.0.1", ca, Map.new())
+        let srv = BoundPgServer.new("127.0.0.1", ca)
         let srv_box = std.sync.Mutex.new<Option<BoundPgServer>>(.Some(move srv))
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)
@@ -287,10 +292,7 @@ test "pg_server TCP startup auth simple query and TLS upgrade" {
 test "pg_server RawTcp bidirectional relay loop" {
     let mem = pg_wire.MemoryPgBackendHandle.new()
     defer pg_wire.MemoryPgBackendHandle.release(move mem)
-    let ca = generate_local_ca(88u64, TEST_NOW_MS) catch { _ => {
-        assert false
-        return
-    } }
+    let ca = test_local_ca(88u64)
 
     provide { std.sys.Host, std.tasks.PoolTasks, pg_wire.PgBackend.Memory(move mem.inner.share()) } {
         // Mock raw backend on an ephemeral loopback port.
@@ -317,7 +319,7 @@ test "pg_server RawTcp bidirectional relay loop" {
         rlistener.backend_port = backend_port
         mem.set_listener(rlistener)
 
-        let srv = BoundPgServer.new("127.0.0.1", ca, Map.new())
+        let srv = BoundPgServer.new("127.0.0.1", ca)
         let srv_box = std.sync.Mutex.new<Option<BoundPgServer>>(.Some(move srv))
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)
@@ -452,10 +454,7 @@ priv fn tls_recv_until_tag(
 test "pg_server TLS 1.3 upgrade handshake and encrypted query" {
     let mem = pg_wire.MemoryPgBackendHandle.new()
     defer pg_wire.MemoryPgBackendHandle.release(move mem)
-    let ca = generate_local_ca(99u64, TEST_NOW_MS) catch { _ => {
-        assert false
-        return
-    } }
+    let ca = test_local_ca(99u64)
     let ca_pem = ca.ca_pem.clone()
 
     provide { std.sys.Host, std.tasks.PoolTasks, pg_wire.PgBackend.Memory(move mem.inner.share()) } {
@@ -474,7 +473,7 @@ test "pg_server TLS 1.3 upgrade handshake and encrypted query" {
             returns_rows: true,
         })
 
-        let srv = BoundPgServer.new("127.0.0.1", ca, Map.new())
+        let srv = BoundPgServer.new("127.0.0.1", ca)
         let srv_box = std.sync.Mutex.new<Option<BoundPgServer>>(.Some(move srv))
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)

@@ -29,6 +29,18 @@ Lock {
       caps: [.Fs]
     }
     LockedDep {
+      name: "tls_ca"
+      url: "https://github.com/adonm/blood-crypto.git"
+      version: "0.2.0"
+      rev: "v0.4.0"
+      commit: "af762f752d1921448762fcc241d6fee0ce00a54e"
+      hash: "blake3:5cfef635a66a9d1e9579565cb5bf218ba5d50c9dcb5e56d6218738ab70e0f028"
+      path: "pkg/tls_ca"
+      deps: ["tls"]
+      test_only: true
+      caps: [.Fs]
+    }
+    LockedDep {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

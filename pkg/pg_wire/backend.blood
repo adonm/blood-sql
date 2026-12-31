@@ -18,7 +18,6 @@ pub struct MemoryPgBackendState {
     pub results: Map<str, SqlQueryResult> = Map.new()
     pub errors: Map<str, SqlExecError> = Map.new()
     pub passwords: Map<str, str> = Map.new()
-    pub iam_users: Map<str, bool> = Map.new()
     pub calls: Vec<MemorySqlCall> = []
 }
 
@@ -66,12 +65,6 @@ pub fn MemoryPgBackendHandle.set_error(h: MemoryPgBackendHandle, sql: str, err: 
 pub fn MemoryPgBackendHandle.set_password(h: MemoryPgBackendHandle, user: str, password: str) {
     std.sync.Shared.with_mutex<MemoryPgBackendState, ()>(h.inner, { mut st =>
         st.passwords.insert(mem_ascii_lower(user), password.clone())
-    })
-}
-
-pub fn MemoryPgBackendHandle.add_iam_user(h: MemoryPgBackendHandle, user: str) {
-    std.sync.Shared.with_mutex<MemoryPgBackendState, ()>(h.inner, { mut st =>
-        st.iam_users.insert(mem_ascii_lower(user), true)
     })
 }
 
@@ -159,22 +152,11 @@ pub layer PgBackend.Memory(
 
     fn check_pg_auth(listener: PgListenerConfig, req: PgAuthRequest) -> PgAuthDecision {
         std.sync.Shared.with_mutex<MemoryPgBackendState, PgAuthDecision>(inner, { mut st =>
-            let user_lower = mem_ascii_lower(req.user.clone())
-            let master_lower = mem_ascii_lower(listener.master_user.clone())
-            let has_iam = st.iam_users.get_cloned(user_lower.clone()) ?? false
-            if req.is_iam_token {
-                if !listener.iam_enabled || !has_iam {
-                    return PgAuthDecision.PasswordFailed {
-                        message: "password authentication failed for user \"${req.user}\""
-                    }
-                }
+            if req.is_relay {
                 return PgAuthDecision.Allowed { effective_user: req.user.clone() }
             }
-            if listener.iam_enabled && has_iam {
-                return PgAuthDecision.PamFailed {
-                    message: "PAM authentication failed for user \"${req.user}\""
-                }
-            }
+            let user_lower = mem_ascii_lower(req.user.clone())
+            let master_lower = mem_ascii_lower(listener.master_user.clone())
             if user_lower == master_lower {
                 if req.password == listener.master_password {
                     return PgAuthDecision.Allowed { effective_user: req.user.clone() }
