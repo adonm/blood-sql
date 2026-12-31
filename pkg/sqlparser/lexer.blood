@@ -250,7 +250,7 @@ pub fn tokenize(src: str) -> Vec<Token> fails { ParseError } {
     let b: [u8] = src
     let n = b.len()
     let i: u64 = 0
-    let out: Vec<Token> = []
+    let out: Vec<Token> = Vec.with_capacity(n / 4 + 8)
 
     while i < n {
         let c = b[i]
