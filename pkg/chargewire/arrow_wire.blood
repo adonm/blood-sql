@@ -612,7 +612,7 @@ pub fn column_to_arrow_array(col: ColumnVector) -> arrow.Array fails { Error } {
             arrow.BooleanBuilder.finish(move b)
         }
         .Int64 => {
-            let b = arrow.Int64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i64>(n)
             for i in 0..n {
                 if col.validity.is_valid(i) {
                     b.append(col.ints[i])
@@ -620,10 +620,10 @@ pub fn column_to_arrow_array(col: ColumnVector) -> arrow.Array fails { Error } {
                     b.append_null()
                 }
             }
-            arrow.Int64Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Date => {
-            let b = arrow.Int32Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i32>(n)
             for i in 0..n {
                 if col.validity.is_valid(i) {
                     b.append(col.ints[i].to_i32())
@@ -632,13 +632,13 @@ pub fn column_to_arrow_array(col: ColumnVector) -> arrow.Array fails { Error } {
                 }
             }
             try {
-                arrow.Int32Builder.finish_as(move b, arrow.DataType.Date32)?
+                arrow.PrimitiveBuilder.finish_as(move b, arrow.DataType.Date32)?
             } catch {
                 e => fail .Internal { message: std.text.show(e) }
             }
         }
         .Timestamp => {
-            let b = arrow.Int64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i64>(n)
             for i in 0..n {
                 if col.validity.is_valid(i) {
                     b.append(col.ints[i])
@@ -647,7 +647,7 @@ pub fn column_to_arrow_array(col: ColumnVector) -> arrow.Array fails { Error } {
                 }
             }
             try {
-                arrow.Int64Builder.finish_as(
+                arrow.PrimitiveBuilder.finish_as(
                     move b,
                     arrow.DataType.Timestamp { unit: arrow.TimeUnit.Microsecond, timezone: .None },
                 )?
@@ -656,7 +656,7 @@ pub fn column_to_arrow_array(col: ColumnVector) -> arrow.Array fails { Error } {
             }
         }
         .Float64 => {
-            let b = arrow.Float64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<f64>(n)
             for i in 0..n {
                 if col.validity.is_valid(i) {
                     b.append(col.floats[i])
@@ -664,7 +664,7 @@ pub fn column_to_arrow_array(col: ColumnVector) -> arrow.Array fails { Error } {
                     b.append_null()
                 }
             }
-            arrow.Float64Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Varchar => {
             let b = arrow.StringBuilder.with_capacity(n, n * 8)
@@ -1761,54 +1761,54 @@ priv fn build_all_null_array(target: arrow.Field, n: u64) -> arrow.Array fails {
             arrow.BooleanBuilder.finish(move b)
         }
         .Int8 => {
-            let b = arrow.Int8Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i8>(n)
             for _ in 0..n { b.append_null() }
-            arrow.Int8Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Int16 => {
-            let b = arrow.Int16Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i16>(n)
             for _ in 0..n { b.append_null() }
-            arrow.Int16Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Int32 => {
-            let b = arrow.Int32Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i32>(n)
             for _ in 0..n { b.append_null() }
-            arrow.Int32Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Int64 => {
-            let b = arrow.Int64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i64>(n)
             for _ in 0..n { b.append_null() }
-            arrow.Int64Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .UInt8 => {
-            let b = arrow.UInt8Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<u8>(n)
             for _ in 0..n { b.append_null() }
-            arrow.UInt8Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .UInt16 => {
-            let b = arrow.UInt16Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<u16>(n)
             for _ in 0..n { b.append_null() }
-            arrow.UInt16Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .UInt32 => {
-            let b = arrow.UInt32Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<u32>(n)
             for _ in 0..n { b.append_null() }
-            arrow.UInt32Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .UInt64 => {
-            let b = arrow.UInt64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<u64>(n)
             for _ in 0..n { b.append_null() }
-            arrow.UInt64Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Float32 => {
-            let b = arrow.Float32Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<f32>(n)
             for _ in 0..n { b.append_null() }
-            arrow.Float32Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Float64 => {
-            let b = arrow.Float64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<f64>(n)
             for _ in 0..n { b.append_null() }
-            arrow.Float64Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .LargeUtf8 => {
             let b = arrow.LargeStringBuilder.with_capacity(n, 0u64)
@@ -1833,24 +1833,24 @@ priv fn build_all_null_array(target: arrow.Field, n: u64) -> arrow.Array fails {
             arrow.Array.Primitive(move pa)
         }
         .Date32 => {
-            let b = arrow.Int32Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i32>(n)
             for _ in 0..n { b.append_null() }
-            try { arrow.Int32Builder.finish_as(move b, arrow.DataType.Date32)? } catch {
+            try { arrow.PrimitiveBuilder.finish_as(move b, arrow.DataType.Date32)? } catch {
                 e => fail .Internal { message: std.text.show(e) }
             }
         }
         .Time64 { unit } => {
-            let b = arrow.Int64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i64>(n)
             for _ in 0..n { b.append_null() }
-            try { arrow.Int64Builder.finish_as(move b, arrow.DataType.Time64 { unit })? } catch {
+            try { arrow.PrimitiveBuilder.finish_as(move b, arrow.DataType.Time64 { unit })? } catch {
                 e => fail .Internal { message: std.text.show(e) }
             }
         }
         .Timestamp { unit, timezone } => {
-            let b = arrow.Int64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i64>(n)
             for _ in 0..n { b.append_null() }
             try {
-                arrow.Int64Builder.finish_as(move b, arrow.DataType.Timestamp { unit, timezone: timezone.clone() })?
+                arrow.PrimitiveBuilder.finish_as(move b, arrow.DataType.Timestamp { unit, timezone: timezone.clone() })?
             } catch {
                 e => fail .Internal { message: std.text.show(e) }
             }
@@ -1911,8 +1911,8 @@ priv fn encode_int_list_column(
     let n = col.len
     let offsets = std.bytes.Bytes.with_capacity((n + 1u64) * 4u64)
     let nb = arrow.NullBuilder.with_capacity(n)
-    let b32 = arrow.Int32Builder.with_capacity(if is_i32 { n * 2u64 } else { 0u64 })
-    let b64 = arrow.Int64Builder.with_capacity(if !is_i32 { n * 2u64 } else { 0u64 })
+    let b32 = arrow.PrimitiveBuilder.with_capacity<i32>(if is_i32 { n * 2u64 } else { 0u64 })
+    let b64 = arrow.PrimitiveBuilder.with_capacity<i64>(if !is_i32 { n * 2u64 } else { 0u64 })
     let cur_off: u32 = 0u32
     offsets.push_u32_le(0u32)
 
@@ -1961,9 +1961,9 @@ priv fn encode_int_list_column(
     }
 
     let child_arr = if is_i32 {
-        arrow.Int32Builder.finish(move b32)
+        arrow.PrimitiveBuilder.finish(move b32)
     } else {
-        arrow.Int64Builder.finish(move b64)
+        arrow.PrimitiveBuilder.finish(move b64)
     }
     let la = try {
         arrow.ListArray.from_parts(
@@ -2113,84 +2113,84 @@ priv fn build_typed_array_from_opt_strs(target: arrow.Field, vals: [Option<str>]
             arrow.BooleanBuilder.finish(move b)
         }
         .Int8 => {
-            let b = arrow.Int8Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i8>(n)
             for v in vals {
                 if v is .Some(s) { b.append(((try std.num.parse_i64(s.trim())).ok() ?? 0).to_i8()) }
                 else { b.append_null() }
             }
-            arrow.Int8Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Int16 => {
-            let b = arrow.Int16Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i16>(n)
             for v in vals {
                 if v is .Some(s) { b.append(((try std.num.parse_i64(s.trim())).ok() ?? 0).to_i16()) }
                 else { b.append_null() }
             }
-            arrow.Int16Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Int32 => {
-            let b = arrow.Int32Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i32>(n)
             for v in vals {
                 if v is .Some(s) { b.append(((try std.num.parse_i64(s.trim())).ok() ?? 0).to_i32()) }
                 else { b.append_null() }
             }
-            arrow.Int32Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Int64 => {
-            let b = arrow.Int64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i64>(n)
             for v in vals {
                 if v is .Some(s) { b.append((try std.num.parse_i64(s.trim())).ok() ?? 0) }
                 else { b.append_null() }
             }
-            arrow.Int64Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .UInt8 => {
-            let b = arrow.UInt8Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<u8>(n)
             for v in vals {
                 if v is .Some(s) { b.append(((try std.num.parse_u64(s.trim())).ok() ?? 0u64).to_u8()) }
                 else { b.append_null() }
             }
-            arrow.UInt8Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .UInt16 => {
-            let b = arrow.UInt16Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<u16>(n)
             for v in vals {
                 if v is .Some(s) { b.append(((try std.num.parse_u64(s.trim())).ok() ?? 0u64).to_u16()) }
                 else { b.append_null() }
             }
-            arrow.UInt16Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .UInt32 => {
-            let b = arrow.UInt32Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<u32>(n)
             for v in vals {
                 if v is .Some(s) { b.append(((try std.num.parse_u64(s.trim())).ok() ?? 0u64).to_u32()) }
                 else { b.append_null() }
             }
-            arrow.UInt32Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .UInt64 => {
-            let b = arrow.UInt64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<u64>(n)
             for v in vals {
                 if v is .Some(s) { b.append((try std.num.parse_u64(s.trim())).ok() ?? 0u64) }
                 else { b.append_null() }
             }
-            arrow.UInt64Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Float32 => {
-            let b = arrow.Float32Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<f32>(n)
             for v in vals {
                 if v is .Some(s) { b.append(((try std.num.parse_f64(s.trim())).ok() ?? 0.0).to_f32()) }
                 else { b.append_null() }
             }
-            arrow.Float32Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Float64 => {
-            let b = arrow.Float64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<f64>(n)
             for v in vals {
                 if v is .Some(s) { b.append((try std.num.parse_f64(s.trim())).ok() ?? 0.0) }
                 else { b.append_null() }
             }
-            arrow.Float64Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .LargeUtf8 => {
             let b = arrow.LargeStringBuilder.with_capacity(n, n * 8u64)
@@ -2480,7 +2480,7 @@ pub fn column_to_arrow_array_typed(
             arrow.LargeStringBuilder.finish(move b)
         }
         .Time64 { unit } if col.ty is .Int64 | .Varchar => {
-            let b = arrow.Int64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i64>(n)
             for i in 0..n {
                 if !col.validity.is_valid(i) {
                     b.append_null()
@@ -2491,58 +2491,58 @@ pub fn column_to_arrow_array_typed(
                 }
             }
             try {
-                arrow.Int64Builder.finish_as(move b, arrow.DataType.Time64 { unit })?
+                arrow.PrimitiveBuilder.finish_as(move b, arrow.DataType.Time64 { unit })?
             } catch {
                 e => fail .Internal { message: std.text.show(e) }
             }
         }
         .Int8 if col.ty is .Int64 => {
-            let b = arrow.Int8Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i8>(n)
             for i in 0..n { if col.validity.is_valid(i) { b.append(col.ints[i].to_i8()) } else { b.append_null() } }
-            arrow.Int8Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Int16 if col.ty is .Int64 => {
-            let b = arrow.Int16Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i16>(n)
             for i in 0..n { if col.validity.is_valid(i) { b.append(col.ints[i].to_i16()) } else { b.append_null() } }
-            arrow.Int16Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Int32 if col.ty is .Int64 => {
-            let b = arrow.Int32Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i32>(n)
             for i in 0..n { if col.validity.is_valid(i) { b.append(col.ints[i].to_i32()) } else { b.append_null() } }
-            arrow.Int32Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .UInt8 if col.ty is .Int64 => {
-            let b = arrow.UInt8Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<u8>(n)
             for i in 0..n { if col.validity.is_valid(i) { b.append(col.ints[i].to_u8()) } else { b.append_null() } }
-            arrow.UInt8Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .UInt16 if col.ty is .Int64 => {
-            let b = arrow.UInt16Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<u16>(n)
             for i in 0..n { if col.validity.is_valid(i) { b.append(col.ints[i].to_u16()) } else { b.append_null() } }
-            arrow.UInt16Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .UInt32 if col.ty is .Int64 => {
-            let b = arrow.UInt32Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<u32>(n)
             for i in 0..n { if col.validity.is_valid(i) { b.append(col.ints[i].to_u32()) } else { b.append_null() } }
-            arrow.UInt32Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .UInt64 if col.ty is .Int64 => {
-            let b = arrow.UInt64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<u64>(n)
             for i in 0..n { if col.validity.is_valid(i) { b.append(col.ints[i].to_u64()) } else { b.append_null() } }
-            arrow.UInt64Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Float32 if col.ty is .Float64 => {
-            let b = arrow.Float32Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<f32>(n)
             for i in 0..n { if col.validity.is_valid(i) { b.append(col.floats[i].to_f32()) } else { b.append_null() } }
-            arrow.Float32Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Float64 if col.ty is .Int64 => {
-            let b = arrow.Float64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<f64>(n)
             for i in 0..n { if col.validity.is_valid(i) { b.append(col.ints[i].to_f64()) } else { b.append_null() } }
-            arrow.Float64Builder.finish(move b)
+            arrow.PrimitiveBuilder.finish(move b)
         }
         .Timestamp { unit, timezone } if col.ty is .Timestamp => {
-            let b = arrow.Int64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i64>(n)
             for i in 0..n {
                 if col.validity.is_valid(i) {
                     let us = col.ints[i]
@@ -2558,7 +2558,7 @@ pub fn column_to_arrow_array_typed(
                 }
             }
             try {
-                arrow.Int64Builder.finish_as(move b, arrow.DataType.Timestamp { unit, timezone: timezone.clone() })?
+                arrow.PrimitiveBuilder.finish_as(move b, arrow.DataType.Timestamp { unit, timezone: timezone.clone() })?
             } catch {
                 e => fail .Internal { message: std.text.show(e) }
             }
@@ -3552,7 +3552,7 @@ pub fn build_primary_keys_stream(
     let tbls: Vec<str> = Vec.with_capacity(rows.len())
     let cols_n: Vec<str> = Vec.with_capacity(rows.len())
     let knames: Vec<Option<str>> = Vec.with_capacity(rows.len())
-    let seq_b = arrow.Int32Builder.with_capacity(rows.len())
+    let seq_b = arrow.PrimitiveBuilder.with_capacity<i32>(rows.len())
     for r in rows {
         cats.push(r.catalog_name.clone())
         schs.push(r.db_schema_name.clone())
@@ -3567,7 +3567,7 @@ pub fn build_primary_keys_stream(
         build_utf8_col(tbls.view_of())?,
         build_utf8_col(cols_n.view_of())?,
         build_opt_utf8_col(knames.view_of())?,
-        arrow.Int32Builder.finish(move seq_b),
+        arrow.PrimitiveBuilder.finish(move seq_b),
     ]
     let batch = try {
         arrow.RecordBatch.new(schema.clone(), move arrs)?
@@ -3606,11 +3606,11 @@ pub fn build_keys_stream(rows: [ForeignKeyRow], codec: str) -> Vec<u8> fails { E
     let fk_schs: Vec<Option<str>> = Vec.with_capacity(rows.len())
     let fk_tbls: Vec<str> = Vec.with_capacity(rows.len())
     let fk_cols: Vec<str> = Vec.with_capacity(rows.len())
-    let seq_b = arrow.Int32Builder.with_capacity(rows.len())
+    let seq_b = arrow.PrimitiveBuilder.with_capacity<i32>(rows.len())
     let fk_names: Vec<Option<str>> = Vec.with_capacity(rows.len())
     let pk_names: Vec<Option<str>> = Vec.with_capacity(rows.len())
-    let upd_b = arrow.UInt8Builder.with_capacity(rows.len())
-    let del_b = arrow.UInt8Builder.with_capacity(rows.len())
+    let upd_b = arrow.PrimitiveBuilder.with_capacity<u8>(rows.len())
+    let del_b = arrow.PrimitiveBuilder.with_capacity<u8>(rows.len())
     for r in rows {
         pk_cats.push(r.pk_catalog_name.clone())
         pk_schs.push(r.pk_db_schema_name.clone())
@@ -3635,11 +3635,11 @@ pub fn build_keys_stream(rows: [ForeignKeyRow], codec: str) -> Vec<u8> fails { E
         build_opt_utf8_col(fk_schs.view_of())?,
         build_utf8_col(fk_tbls.view_of())?,
         build_utf8_col(fk_cols.view_of())?,
-        arrow.Int32Builder.finish(move seq_b),
+        arrow.PrimitiveBuilder.finish(move seq_b),
         build_opt_utf8_col(fk_names.view_of())?,
         build_opt_utf8_col(pk_names.view_of())?,
-        arrow.UInt8Builder.finish(move upd_b),
-        arrow.UInt8Builder.finish(move del_b),
+        arrow.PrimitiveBuilder.finish(move upd_b),
+        arrow.PrimitiveBuilder.finish(move del_b),
     ]
     let batch = try {
         arrow.RecordBatch.new(schema.clone(), move arrs)?
@@ -3726,27 +3726,27 @@ pub fn build_type_info_stream(
 
     let n = matched.len()
     let b_type_name = arrow.StringBuilder.with_capacity(n, n * 12)
-    let b_data_type = arrow.Int32Builder.with_capacity(n)
-    let b_col_size = arrow.Int32Builder.with_capacity(n)
+    let b_data_type = arrow.PrimitiveBuilder.with_capacity<i32>(n)
+    let b_col_size = arrow.PrimitiveBuilder.with_capacity<i32>(n)
     let b_lit_pre = arrow.StringBuilder.with_capacity(n, n)
     let b_lit_suf = arrow.StringBuilder.with_capacity(n, n)
     let cp_offsets = std.bytes.Bytes.with_capacity((n + 1) * 4)
     cp_offsets.push_u32_le(0u32)
     let b_cp_items = arrow.StringBuilder.with_capacity(4, 32)
     let cp_count: u32 = 0u32
-    let b_nullable = arrow.Int32Builder.with_capacity(n)
+    let b_nullable = arrow.PrimitiveBuilder.with_capacity<i32>(n)
     let b_case_sens = arrow.BooleanBuilder.with_capacity(n)
-    let b_searchable = arrow.Int32Builder.with_capacity(n)
+    let b_searchable = arrow.PrimitiveBuilder.with_capacity<i32>(n)
     let b_unsigned = arrow.BooleanBuilder.with_capacity(n)
     let b_fixed_ps = arrow.BooleanBuilder.with_capacity(n)
     let b_auto_inc = arrow.BooleanBuilder.with_capacity(n)
     let b_local_name = arrow.StringBuilder.with_capacity(n, n * 12)
-    let b_min_scale = arrow.Int32Builder.with_capacity(n)
-    let b_max_scale = arrow.Int32Builder.with_capacity(n)
-    let b_sql_dt = arrow.Int32Builder.with_capacity(n)
-    let b_dt_sub = arrow.Int32Builder.with_capacity(n)
-    let b_radix = arrow.Int32Builder.with_capacity(n)
-    let b_iv_prec = arrow.Int32Builder.with_capacity(n)
+    let b_min_scale = arrow.PrimitiveBuilder.with_capacity<i32>(n)
+    let b_max_scale = arrow.PrimitiveBuilder.with_capacity<i32>(n)
+    let b_sql_dt = arrow.PrimitiveBuilder.with_capacity<i32>(n)
+    let b_dt_sub = arrow.PrimitiveBuilder.with_capacity<i32>(n)
+    let b_radix = arrow.PrimitiveBuilder.with_capacity<i32>(n)
+    let b_iv_prec = arrow.PrimitiveBuilder.with_capacity<i32>(n)
 
     for td in matched {
         try {
@@ -3816,24 +3816,24 @@ pub fn build_type_info_stream(
 
     let arrs: Vec<arrow.Array> = [
         arrow.StringBuilder.finish(move b_type_name),
-        arrow.Int32Builder.finish(move b_data_type),
-        arrow.Int32Builder.finish(move b_col_size),
+        arrow.PrimitiveBuilder.finish(move b_data_type),
+        arrow.PrimitiveBuilder.finish(move b_col_size),
         arrow.StringBuilder.finish(move b_lit_pre),
         arrow.StringBuilder.finish(move b_lit_suf),
         arrow.Array.List(move cp_list),
-        arrow.Int32Builder.finish(move b_nullable),
+        arrow.PrimitiveBuilder.finish(move b_nullable),
         arrow.BooleanBuilder.finish(move b_case_sens),
-        arrow.Int32Builder.finish(move b_searchable),
+        arrow.PrimitiveBuilder.finish(move b_searchable),
         arrow.BooleanBuilder.finish(move b_unsigned),
         arrow.BooleanBuilder.finish(move b_fixed_ps),
         arrow.BooleanBuilder.finish(move b_auto_inc),
         arrow.StringBuilder.finish(move b_local_name),
-        arrow.Int32Builder.finish(move b_min_scale),
-        arrow.Int32Builder.finish(move b_max_scale),
-        arrow.Int32Builder.finish(move b_sql_dt),
-        arrow.Int32Builder.finish(move b_dt_sub),
-        arrow.Int32Builder.finish(move b_radix),
-        arrow.Int32Builder.finish(move b_iv_prec),
+        arrow.PrimitiveBuilder.finish(move b_min_scale),
+        arrow.PrimitiveBuilder.finish(move b_max_scale),
+        arrow.PrimitiveBuilder.finish(move b_sql_dt),
+        arrow.PrimitiveBuilder.finish(move b_dt_sub),
+        arrow.PrimitiveBuilder.finish(move b_radix),
+        arrow.PrimitiveBuilder.finish(move b_iv_prec),
     ]
     let batch = try {
         arrow.RecordBatch.new(schema.clone(), move arrs)?

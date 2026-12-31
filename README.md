@@ -2,7 +2,7 @@
 
 [![BloodPkg](https://bloodpkg.org/badge/adonm/blood-sql.svg)](https://bloodpkg.org/pkg/adonm/blood-sql/)
 
-Pure-[Blood](https://github.com/anomalyco/blood) SQL parser and database wire protocol monorepo (Apache-2.0, targets Blood `v0.0.25`, zero `unsafe`, zero FFI).
+Pure-[Blood](https://github.com/anomalyco/blood) SQL parser and database wire protocol monorepo (Apache-2.0, targets Blood `v0.0.28`, zero `unsafe`, zero FFI).
 
 ## Packages
 

@@ -6,7 +6,7 @@ Part of the [`adonm/blood-sql`](../../README.md) monorepo.
 
 ## Installation
 
-Add `chargewire` to your Blood package (targets Blood `v0.0.25`):
+Add `chargewire` to your Blood package (targets Blood `v0.0.28`):
 
 ```sh
 blood pkg add --name chargewire --path pkg/chargewire --caps Clock,Random github:adonm/blood-sql@v0.1.0
