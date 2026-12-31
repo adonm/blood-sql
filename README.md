@@ -10,6 +10,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) SQL parser and database wire pr
 |---|---|---|---|---|
 | `sqlparser` | [`pkg/sqlparser`](pkg/sqlparser) | `[]` | none | DuckDB 2.0 & PostgreSQL-dialect SQL lexer, flat arena AST (`AstArena`), and parser |
 | `quack_wire` | [`pkg/quack_wire`](pkg/quack_wire) | `[]` | none | DuckDB Quack v3 binary RPC & `StorageVersion::V2_0_0` columnar `DataChunk` wire codec |
+| `sql_dialect` | [`pkg/sql_dialect`](pkg/sql_dialect) | `[]` | none | PostgreSQL/MySQL → SQLite dialect translation, column type metadata, and statement helpers |
 | `chargewire` | [`pkg/chargewire`](pkg/chargewire) | `[.Clock, .Random]` | `arrow` (`.Blood`) | Chargewire 1.0 (Spec 2.7.1) HTTP / Apache Arrow IPC SQL & ADBC server protocol library |
 
 ## Installation
@@ -68,6 +69,17 @@ Or with the CLI:
 blood pkg add --name chargewire --path pkg/chargewire --caps Clock,Random github:adonm/blood-sql@v0.1.0
 ```
 
+### `sql_dialect`
+
+```blood
+deps: [
+    Dep {
+        name: "sql_dialect"
+        source: .Git { url: "https://github.com/adonm/blood-sql.git", tag: "v0.2.0", path: "pkg/sql_dialect" }
+    }
+]
+```
+
 ## Overview
 
 ### `pkg/sqlparser` (`namespace sqlparser`)
@@ -82,6 +94,12 @@ blood pkg add --name chargewire --path pkg/chargewire --caps Clock,Random github
 - **DuckDB `v2.0.1` binary framing**: `BinaryWriter` / `BinaryReader` with ULEB128/SLEB128 VarInts, little-endian IEEE-754 floats, 128-bit `HugeInt`, `optional_idx`, length-prefixed UTF-8 strings, and `0xFFFF`-terminated tagged objects.
 - **Columnar type & vector codec**: `LogicalType` (primitives, `DECIMAL`, `LIST`, `STRUCT`, `MAP`, `ARRAY`, `ENUM`, `GEOMETRY`), `StorageVersion::V2_0_0` `VARCHAR`/`BLOB` (`107`/`108`/`109`) + legacy `102`, 64-bit packed `ValidityMask`, `FLAT`/`CONSTANT`/`SEQUENCE`/`DICTIONARY` vectors, lossless `LIST(VARCHAR)`, and `DataChunkWrapper`.
 - **All 14 Quack v3 RPC messages**: `Envelope`, `MessageHeader`, `Body`, `encode_envelope`, `decode_envelope`, `encode_success_response`, `encode_error_response`.
+
+### `pkg/sql_dialect` (`namespace sql_dialect`)
+
+- **DDL/DML translation**: PostgreSQL/MySQL DDL and DML/query rewriting to SQLite, including `SERIAL`, `ON DUPLICATE KEY UPDATE`, `UNHEX`, `ARRAY[...]`, `point(...)`, and placeholders.
+- **Column metadata**: `SqlColumnType` (PostgreSQL OIDs, JDBC types, engine type names) and `SqlColMeta` tracked from DDL and query expressions.
+- **Entrypoints**: `translate_create_table`, `translate_dml_or_query`, `SqlColumnType.from_decl`.
 
 ### `pkg/chargewire` (`namespace chargewire`)
 

@@ -1,0 +1,6 @@
+/// Pure-Blood PostgreSQL/MySQL to SQLite dialect translation and SQL column type metadata.
+Package {
+    name: "sql_dialect"
+    version: "0.1.0"
+    caps: []
+}

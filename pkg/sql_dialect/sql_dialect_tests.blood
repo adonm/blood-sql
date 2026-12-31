@@ -1,0 +1,35 @@
+namespace sql_dialect
+
+test "postgres and mysql ddl/dml translation" {
+    let tables: Map<str, Map<str, SqlColMeta>> = Map.new()
+    let ddl = translate_create_table(
+        "CREATE TABLE items (id SERIAL PRIMARY KEY, name TEXT NOT NULL, tags TEXT[], created_at TIMESTAMP, active BOOLEAN DEFAULT true)",
+        mut tables,
+    )
+    assert ddl.contains("AUTOINCREMENT")
+    let cols = tables.get_cloned("items") ?? Map.new()
+    assert cols.get_cloned("id") is .Some(_)
+    assert cols.get_cloned("tags") is .Some(_)
+    assert (cols.get_cloned("tags") ?? SqlColMeta.simple("tags", .Unknown)).col_type == .ArrayText
+    assert (cols.get_cloned("created_at") ?? SqlColMeta.simple("created_at", .Unknown)).col_type == .Timestamp
+
+    let upd = translate_dml_or_query("UPDATE `items` SET name = 'x' WHERE id = $1")
+    assert upd.contains("UPDATE \"items\"")
+    assert upd.contains("?1")
+
+    let upsert = translate_dml_or_query("INSERT INTO items (id, name) VALUES (1, 'a') ON DUPLICATE KEY UPDATE name = VALUES(name)")
+    assert upsert.contains("ON CONFLICT DO UPDATE SET")
+    assert upsert.contains("excluded.name")
+
+    let unhexed = translate_dml_or_query("SELECT UNHEX('0102')")
+    assert unhexed.contains("X'0102'")
+
+    let arr = translate_dml_or_query("SELECT ARRAY[1, 2, 3]")
+    assert arr.contains("__SQL_ARRAY__:[1,2,3]")
+
+    let pt = translate_dml_or_query("SELECT point(1, 2)::text")
+    assert pt.contains("'(' || (1) || ',' || (2) || ')'")
+
+    let bad = translate_dml_or_query("SELECT interval '1 day'")
+    assert bad.contains("__SQL_UNSUPPORTED_TYPE__:interval")
+}

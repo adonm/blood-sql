@@ -1,0 +1,1314 @@
+/// Pure-Blood SQL dialect translation (PostgreSQL/MySQL -> SQLite), column type metadata,
+/// and statement splitting helpers.
+namespace sql_dialect
+
+priv fn ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        let ca = s.byte(i)
+        let cb = prefix.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn is_sql_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_'
+}
+
+pub fn is_sql_ident_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+pub fn first_sql_word(s: str) -> str {
+    nth_word(s, 0u64)
+}
+
+priv fn nth_word(s: str, target_idx: u64) -> str {
+    let n = s.len()
+    let i: u64 = 0u64
+    let cur: u64 = 0u64
+    while i < n {
+        while i < n && (is_space(s.byte(i)) || s.byte(i) == ';' || s.byte(i) == '(') { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_space(s.byte(i)) && s.byte(i) != ';' && s.byte(i) != '(' && s.byte(i) != ')' && s.byte(i) != ',' { i += 1u64 }
+        if cur == target_idx { return s[start..i] }
+        cur += 1u64
+    }
+    ""
+}
+
+priv fn unquote_ident(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 96u8 && last == 96u8) || (first == 39u8 && last == 39u8) {
+            return t[1u64..(t.len() - 1u64)].clone()
+        }
+    }
+    t
+}
+
+/// SQL logical column type tracked from DDL and query expressions for PostgreSQL OIDs and RDS Data API metadata.
+@derive(Copy, Eq, Show)
+pub enum SqlColumnType {
+    Int2,
+    Int4,
+    Int8,
+    Float4,
+    Float8,
+    Numeric,
+    Bool,
+    Text,
+    Varchar,
+    Char,
+    Bytea,
+    Date,
+    Time,
+    Timestamp,
+    Timestamptz,
+    Uuid,
+    Json,
+    Jsonb,
+    ArrayInt,
+    ArrayText,
+    ArrayBool,
+    ArrayFloat,
+    Unknown,
+}
+
+/// Returns PostgreSQL wire protocol type OID for a column type.
+pub fn SqlColumnType.pg_oid(t: SqlColumnType) -> u32 {
+    match t {
+        .Bool => 16u32,
+        .Bytea => 17u32,
+        .Int8 => 20u32,
+        .Int2 => 21u32,
+        .Int4 => 23u32,
+        .Text => 25u32,
+        .Json => 114u32,
+        .Float4 => 700u32,
+        .Float8 => 701u32,
+        .ArrayBool => 1000u32,
+        .ArrayInt => 1007u32,
+        .ArrayText => 1009u32,
+        .ArrayFloat => 1022u32,
+        .Char => 1042u32,
+        .Varchar => 1043u32,
+        .Date => 1082u32,
+        .Time => 1083u32,
+        .Timestamp => 1114u32,
+        .Timestamptz => 1184u32,
+        .Numeric => 1700u32,
+        .Uuid => 2950u32,
+        .Jsonb => 3802u32,
+        .Unknown => 25u32,
+    }
+}
+
+/// Returns `java.sql.Types` integer code for RDS Data API `columnMetadata.type`.
+pub fn SqlColumnType.jdbc_type(t: SqlColumnType) -> i64 {
+    match t {
+        .Bool => -7i64,
+        .Bytea => -2i64,
+        .Int8 => -5i64,
+        .Int2 => 5i64,
+        .Int4 => 4i64,
+        .Float4 => 7i64,
+        .Float8 => 8i64,
+        .Numeric => 2i64,
+        .Date => 91i64,
+        .Time => 92i64,
+        .Timestamp => 93i64,
+        .Timestamptz => 93i64,
+        .ArrayInt => 2003i64,
+        .ArrayText => 2003i64,
+        .ArrayBool => 2003i64,
+        .ArrayFloat => 2003i64,
+        .Char => 1i64,
+        .Text => 12i64,
+        .Varchar => 12i64,
+        .Uuid => 1111i64,
+        .Json => 1111i64,
+        .Jsonb => 1111i64,
+        .Unknown => 12i64,
+    }
+}
+
+/// Returns base JDBC element type for array columns, or 0 for scalar columns.
+pub fn SqlColumnType.array_base_jdbc_type(t: SqlColumnType) -> i64 {
+    match t {
+        .ArrayInt => 4i64,
+        .ArrayText => 12i64,
+        .ArrayBool => -7i64,
+        .ArrayFloat => 8i64,
+        _ => 0i64,
+    }
+}
+
+/// Returns engine-native type name string for RDS Data API `columnMetadata.typeName`.
+pub fn SqlColumnType.type_name(t: SqlColumnType, mysql_mode: bool) -> str {
+    if mysql_mode {
+        match t {
+            .Bool => "BIT",
+            .Bytea => "BLOB",
+            .Int8 => "BIGINT",
+            .Int2 => "SMALLINT",
+            .Int4 => "INT",
+            .Float4 => "FLOAT",
+            .Float8 => "DOUBLE",
+            .Numeric => "DECIMAL",
+            .Date => "DATE",
+            .Time => "TIME",
+            .Timestamp => "DATETIME",
+            .Timestamptz => "TIMESTAMP",
+            .Char => "CHAR",
+            .Varchar => "VARCHAR",
+            .Text => "TEXT",
+            .Uuid => "VARCHAR",
+            .Json => "JSON",
+            .Jsonb => "JSON",
+            .ArrayInt => "JSON",
+            .ArrayText => "JSON",
+            .ArrayBool => "JSON",
+            .ArrayFloat => "JSON",
+            .Unknown => "VARCHAR",
+        }
+    } else {
+        match t {
+            .Bool => "bool",
+            .Bytea => "bytea",
+            .Int8 => "int8",
+            .Int2 => "int2",
+            .Int4 => "int4",
+            .Float4 => "float4",
+            .Float8 => "float8",
+            .Numeric => "numeric",
+            .Date => "date",
+            .Time => "time",
+            .Timestamp => "timestamp",
+            .Timestamptz => "timestamptz",
+            .Char => "bpchar",
+            .Varchar => "varchar",
+            .Text => "text",
+            .Uuid => "uuid",
+            .Json => "json",
+            .Jsonb => "jsonb",
+            .ArrayInt => "_int4",
+            .ArrayText => "_text",
+            .ArrayBool => "_bool",
+            .ArrayFloat => "_float8",
+            .Unknown => "text",
+        }
+    }
+}
+
+/// Parses a declared SQL column type string into a `SqlColumnType`.
+pub fn SqlColumnType.from_decl(decl: str) -> SqlColumnType {
+    let raw = ascii_lower(decl.trim())
+    if raw.ends_with("[]") {
+        let base = raw[0u64..(raw.len() - 2u64)].trim()
+        if base.starts_with("bool") {
+            return .ArrayBool
+        }
+        if base.starts_with("int") || base == "bigint" || base == "smallint" || base == "serial" {
+            return .ArrayInt
+        }
+        if base.starts_with("float") || base.starts_with("double") || base == "real" || base.starts_with("numeric") || base.starts_with("decimal") {
+            return .ArrayFloat
+        }
+        return .ArrayText
+    }
+    if raw.starts_with("tinyint(1)") || raw == "bool" || raw == "boolean" || raw == "bit(1)" || raw == "bit" {
+        return .Bool
+    }
+    if raw == "smallint" || raw == "int2" || raw == "smallserial" || raw.starts_with("smallint(") || raw.starts_with("tinyint") {
+        return .Int2
+    }
+    if raw == "bigint" || raw == "int8" || raw == "bigserial" || raw.starts_with("bigint(") {
+        return .Int8
+    }
+    if raw == "int" || raw == "integer" || raw == "int4" || raw == "serial" || raw.starts_with("int(") || raw.starts_with("integer(") || raw == "mediumint" {
+        return .Int4
+    }
+    if raw == "real" || raw == "float4" || raw == "float" || raw.starts_with("float(") {
+        return .Float4
+    }
+    if raw == "double" || raw == "double precision" || raw == "float8" || raw.starts_with("double(") {
+        return .Float8
+    }
+    if raw.starts_with("numeric") || raw.starts_with("decimal") {
+        return .Numeric
+    }
+    if raw == "bytea" || raw.contains("blob") || raw.starts_with("varbinary") || raw.starts_with("binary") {
+        return .Bytea
+    }
+    if raw == "timestamptz" || raw.starts_with("timestamp with time zone") {
+        return .Timestamptz
+    }
+    if raw.starts_with("timestamp") || raw.starts_with("datetime") {
+        return .Timestamp
+    }
+    if raw == "date" {
+        return .Date
+    }
+    if raw.starts_with("time") {
+        return .Time
+    }
+    if raw == "uuid" {
+        return .Uuid
+    }
+    if raw == "jsonb" {
+        return .Jsonb
+    }
+    if raw == "json" {
+        return .Json
+    }
+    if raw.starts_with("char(") || raw == "char" || raw == "bpchar" {
+        return .Char
+    }
+    if raw.starts_with("varchar") || raw.starts_with("character varying") || raw.starts_with("nvarchar") {
+        return .Varchar
+    }
+    if raw.contains("text") || raw == "clob" {
+        return .Text
+    }
+    .Unknown
+}
+
+/// Column metadata attached to a table schema or query result set.
+@derive(Eq, Show)
+pub struct SqlColMeta {
+    pub name: str,
+    pub label: str,
+    pub table_name: str,
+    pub schema_name: str,
+    pub col_type: SqlColumnType,
+    pub not_null: bool,
+    pub auto_increment: bool,
+    pub precision: i64,
+    pub scale: i64,
+    pub is_signed: bool,
+}
+
+pub fn SqlColMeta.simple(name: str, col_type: SqlColumnType) -> SqlColMeta {
+    let signed = match col_type {
+        .Int2 => true,
+        .Int4 => true,
+        .Int8 => true,
+        .Float4 => true,
+        .Float8 => true,
+        .Numeric => true,
+        _ => false,
+    }
+    SqlColMeta {
+        name: name.clone(),
+        label: name.clone(),
+        table_name: "",
+        schema_name: "",
+        col_type,
+        not_null: false,
+        auto_increment: false,
+        precision: 0i64,
+        scale: 0i64,
+        is_signed: signed,
+    }
+}
+
+
+/// Extracts the primary table name from SELECT ... FROM tbl / INSERT INTO tbl / UPDATE tbl / DELETE FROM tbl.
+priv fn extract_primary_table_name(sql: str) -> str {
+    let tokens = tokenize_words_top_level(sql)
+    let n = tokens.len()
+    for i in 0u64..n {
+        let up = ascii_upper(tokens[i])
+        if (up == "FROM" || up == "INTO" || up == "UPDATE") && i + 1u64 < n {
+            let cand = unquote_ident(tokens[i + 1u64])
+            if cand != "(" && !cand.is_empty() {
+                // Strip schema prefix `public.tbl` -> `tbl`
+                let dot = cand.find(".") catch { std.NotFound { .. } => cand.len() }
+                if dot < cand.len() {
+                    return unquote_ident(cand[(dot + 1u64)..cand.len()])
+                }
+                return cand
+            }
+        }
+    }
+    ""
+}
+
+priv fn tokenize_words_top_level(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = sql.len()
+    let i: u64 = 0u64
+    let depth: i64 = 0i64
+    while i < n {
+        let b = sql.byte(i)
+        if is_space(b) || b == ',' || b == ';' {
+            i += 1u64
+            continue
+        }
+        if b == '\'' {
+            i += 1u64
+            while i < n {
+                if sql.byte(i) == '\'' {
+                    if i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        if b == '(' {
+            depth += 1i64
+            i += 1u64
+            continue
+        }
+        if b == ')' {
+            if depth > 0i64 {
+                depth -= 1i64
+            }
+            i += 1u64
+            continue
+        }
+        if b == '"' || b == '`' {
+            let quote = b
+            let start = i
+            i += 1u64
+            while i < n && sql.byte(i) != quote {
+                i += 1u64
+            }
+            if i < n {
+                i += 1u64
+            }
+            if depth == 0i64 {
+                out.push(sql[start..i].clone())
+            }
+            continue
+        }
+        let start = i
+        while i < n && !is_space(sql.byte(i)) && sql.byte(i) != '(' && sql.byte(i) != ')' && sql.byte(i) != ',' && sql.byte(i) != ';' {
+            i += 1u64
+        }
+        if depth == 0i64 {
+            out.push(sql[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn has_top_level_keyword(sql: str, kw: str) -> bool {
+    let target = ascii_upper(kw)
+    for tok in tokenize_words_top_level(sql) {
+        if ascii_upper(tok) == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses and translates a PostgreSQL/MySQL `CREATE TABLE` DDL statement into SQLite DDL
+/// while recording exact column metadata in `tables`.
+pub fn translate_create_table(sql: str, mut tables: Map<str, Map<str, SqlColMeta>>) -> str {
+    // Normalize backticks to double quotes first outside single quotes.
+    let norm = replace_backticks_outside_strings(sql)
+    let lparen = find_outside_strings(norm, '(', 0u64)
+    if lparen >= norm.len() {
+        return translate_dml_or_query(norm)
+    }
+    let rparen = find_matching_paren(norm, lparen)
+    if rparen >= norm.len() {
+        return translate_dml_or_query(norm)
+    }
+    let header = norm[0u64..lparen].trim()
+    let body = norm[(lparen + 1u64)..rparen]
+
+    // Extract table name from header (last token before `(`).
+    let header_words = tokenize_words_top_level(header)
+    let raw_tbl = if !header_words.is_empty() {
+        unquote_ident(header_words[header_words.len() - 1u64])
+    } else {
+        ""
+    }
+    let dot = raw_tbl.find(".") catch { std.NotFound { .. } => raw_tbl.len() }
+    let tbl_name = if dot < raw_tbl.len() {
+        unquote_ident(raw_tbl[(dot + 1u64)..raw_tbl.len()])
+    } else {
+        raw_tbl.clone()
+    }
+    // Strip schema prefix in header if `public.tbl`
+    let clean_header = if dot < raw_tbl.len() {
+        header.replace(raw_tbl, "\"$tbl_name\"")
+    } else {
+        header
+    }
+
+    let items = split_top_level_commas(body)
+    let col_map: Map<str, SqlColMeta> = Map.new()
+    let translated_items: Vec<str> = []
+
+    for item in items {
+        let piece = item.trim()
+        if piece.is_empty() {
+            continue
+        }
+        let first_up = ascii_upper(first_sql_word(piece))
+        if first_up == "PRIMARY" || first_up == "UNIQUE" || first_up == "FOREIGN" || first_up == "CONSTRAINT" || first_up == "CHECK" {
+            translated_items.push(translate_dml_or_query(piece))
+            continue
+        }
+        if first_up == "KEY" || first_up == "INDEX" || first_up == "FULLTEXT" {
+            // Skip MySQL inline index declarations inside CREATE TABLE.
+            continue
+        }
+        let (col_meta, sqlite_def) = translate_column_def(piece, tbl_name)
+        if !col_meta.name.is_empty() {
+            col_map.insert(ascii_lower(col_meta.name), col_meta)
+        }
+        translated_items.push(sqlite_def)
+    }
+
+    if !tbl_name.is_empty() {
+        tables.insert(ascii_lower(tbl_name), col_map)
+    }
+
+    let joined = std.text.join(translated_items, ", ")
+    "$clean_header ($joined)"
+}
+
+priv fn translate_column_def(def: str, tbl_name: str) -> (SqlColMeta, str) {
+    let n = def.len()
+    let i: u64 = 0u64
+    while i < n && is_space(def.byte(i)) {
+        i += 1u64
+    }
+    let name_start = i
+    if i < n && def.byte(i) == '"' {
+        i += 1u64
+        while i < n && def.byte(i) != '"' {
+            i += 1u64
+        }
+        if i < n {
+            i += 1u64
+        }
+    } else {
+        while i < n && !is_space(def.byte(i)) {
+            i += 1u64
+        }
+    }
+    let raw_col = def[name_start..i].trim()
+    let col_name = unquote_ident(raw_col)
+    let rest = def[i..n].trim()
+
+    // Read type specification (including parenthesized precision/scale, `with time zone`, `double precision`, `[]`).
+    let (type_str, after_type) = split_column_type_and_constraints(rest)
+    let col_type = SqlColumnType.from_decl(type_str)
+    let type_lower = ascii_lower(type_str)
+    let after_up = ascii_upper(after_type)
+    let is_serial = type_lower == "serial" || type_lower == "bigserial" || type_lower == "smallserial"
+    let is_auto_inc = is_serial || after_up.contains("AUTO_INCREMENT") || after_up.contains("AUTOINCREMENT")
+    let not_null = after_up.contains("NOT NULL") || after_up.contains("PRIMARY KEY") || is_serial
+
+    let (prec, scale) = parse_precision_scale(type_str)
+    let signed = match col_type {
+        .Int2 => true,
+        .Int4 => true,
+        .Int8 => true,
+        .Float4 => true,
+        .Float8 => true,
+        .Numeric => true,
+        _ => false,
+    }
+    let meta = SqlColMeta {
+        name: col_name.clone(),
+        label: col_name.clone(),
+        table_name: tbl_name.clone(),
+        schema_name: "",
+        col_type,
+        not_null,
+        auto_increment: is_auto_inc,
+        precision: prec,
+        scale,
+        is_signed: signed,
+    }
+
+    // Build clean SQLite column definition.
+    let sqlite_type = match col_type {
+        .Int2 => "INTEGER",
+        .Int4 => "INTEGER",
+        .Int8 => "INTEGER",
+        .Bool => "INTEGER",
+        .Float4 => "REAL",
+        .Float8 => "REAL",
+        .Numeric => "NUMERIC",
+        .Bytea => "BLOB",
+        _ => "TEXT",
+    }
+    let clean_constraints = clean_column_constraints(after_type, is_auto_inc)
+    let sqlite_def = if is_auto_inc {
+        let no_pk = strip_keyword_pair(clean_constraints, "PRIMARY", "KEY")
+        let no_nn = strip_keyword_pair(no_pk, "NOT", "NULL")
+        if no_nn.trim().is_empty() {
+            "\"$col_name\" INTEGER PRIMARY KEY AUTOINCREMENT"
+        } else {
+            "\"$col_name\" INTEGER PRIMARY KEY AUTOINCREMENT ${no_nn.trim()}"
+        }
+    } else if clean_constraints.trim().is_empty() {
+        "\"$col_name\" $sqlite_type"
+    } else {
+        "\"$col_name\" $sqlite_type ${clean_constraints.trim()}"
+    }
+    (meta, sqlite_def)
+}
+
+priv fn split_column_type_and_constraints(rest: str) -> (str, str) {
+    let n = rest.len()
+    let i: u64 = 0u64
+    let depth: i64 = 0i64
+    let seen_word = false
+    while i < n {
+        let b = rest.byte(i)
+        if b == '(' {
+            depth += 1i64
+            i += 1u64
+            continue
+        }
+        if b == ')' {
+            if depth > 0i64 {
+                depth -= 1i64
+            }
+            i += 1u64
+            continue
+        }
+        if depth == 0i64 && is_space(b) {
+            if seen_word {
+                // Check multi-word SQL types: `double precision`, `character varying`, `timestamp with time zone`, `timestamp without time zone`, `time with time zone`, `time without time zone`, `unsigned`
+                let ahead = ascii_lower(rest[i..n].trim())
+                if ahead.starts_with("precision") || ahead.starts_with("varying")
+                    || ahead.starts_with("with time zone") || ahead.starts_with("without time zone")
+                    || ahead.starts_with("unsigned") {
+                    i += 1u64
+                    continue
+                }
+                break
+            }
+        } else {
+            seen_word = true
+        }
+        i += 1u64
+    }
+    let type_part = rest[0u64..i].trim()
+    let after_part = rest[i..n].trim()
+    // Strip trailing `unsigned` from type_part
+    let tlow = ascii_lower(type_part)
+    if tlow.ends_with(" unsigned") {
+        type_part = type_part[0u64..(type_part.len() - 9u64)].trim()
+    }
+    (type_part, after_part)
+}
+
+priv fn parse_precision_scale(type_str: str) -> (i64, i64) {
+    let lp = type_str.find("(") catch { std.NotFound { .. } => return (0i64, 0i64) }
+    let rp = type_str.find_from(")", lp) catch { std.NotFound { .. } => return (0i64, 0i64) }
+    let inner = type_str[(lp + 1u64)..rp].trim()
+    let parts = inner.split(",")
+    let p = std.num.parse_i64(parts[0].trim()) catch {
+        std.Malformed { .. } => 0i64,
+        std.Overflow { .. } => 0i64,
+    }
+    let sc = if parts.len() >= 2u64 {
+        std.num.parse_i64(parts[1].trim()) catch {
+            std.Malformed { .. } => 0i64,
+            std.Overflow { .. } => 0i64,
+        }
+    } else {
+        0i64
+    }
+    (p, sc)
+}
+
+priv fn clean_column_constraints(c: str, strip_auto_inc: bool) -> str {
+    let out = translate_dml_or_query(c)
+    if strip_auto_inc {
+        out = replace_word_ci(out, "AUTO_INCREMENT", "")
+        out = replace_word_ci(out, "AUTOINCREMENT", "")
+    }
+    out = replace_word_ci(out, "UNSIGNED", "")
+    // Strip MySQL `ON UPDATE CURRENT_TIMESTAMP`
+    let low = ascii_lower(out)
+    let ou = low.find("on update current_timestamp") catch { std.NotFound { .. } => out.len() }
+    if ou < out.len() {
+        let before = out[0u64..ou]
+        let after = out[(ou + 27u64)..out.len()]
+        out = "$before $after"
+    }
+    // Strip `GENERATED BY DEFAULT AS IDENTITY` / `GENERATED ALWAYS AS IDENTITY`
+    let low2 = ascii_lower(out)
+    let gen = low2.find("generated ") catch { std.NotFound { .. } => out.len() }
+    if gen < out.len() && low2.contains("as identity") {
+        let id_pos = low2.find("as identity") catch { std.NotFound { .. } => out.len() }
+        if id_pos < out.len() {
+            let before = out[0u64..gen]
+            let after = out[(id_pos + 11u64)..out.len()]
+            out = "$before $after"
+        }
+    }
+    out.trim()
+}
+
+priv fn strip_keyword_pair(s: str, kw1: str, kw2: str) -> str {
+    let low = ascii_lower(s)
+    let pat = "${ascii_lower(kw1)} ${ascii_lower(kw2)}"
+    let pos = low.find(pat) catch { std.NotFound { .. } => return s.clone() }
+    let before = s[0u64..pos]
+    let after = s[(pos + pat.len())..s.len()]
+    "$before $after"
+}
+
+priv fn record_drop_table(sql: str, mut tables: Map<str, Map<str, SqlColMeta>>) {
+    let idx: u64 = 2u64
+    if ascii_upper(nth_word(sql, 2u64)) == "IF"
+        && ascii_upper(nth_word(sql, 3u64)) == "EXISTS" {
+        idx = 4u64
+    }
+    let tbl = ascii_lower(unquote_ident(nth_word(sql, idx)))
+    let _ = tables.remove(tbl)
+}
+
+priv fn record_alter_table(sql: str, mut tables: Map<str, Map<str, SqlColMeta>>) {
+    let tbl = ascii_lower(unquote_ident(nth_word(sql, 2u64)))
+    let action = ascii_upper(nth_word(sql, 3u64))
+    if action == "ADD" {
+        let w4 = ascii_upper(nth_word(sql, 4u64))
+        let col_idx = if w4 == "COLUMN" { 5u64 } else { 4u64 }
+        let col_name = unquote_ident(nth_word(sql, col_idx))
+        let col_type_str = nth_word(sql, col_idx + 1u64)
+        if !tbl.is_empty() && !col_name.is_empty() {
+            let cmap = tables.get_cloned(tbl) ?? Map.new()
+            let meta = SqlColMeta.simple(col_name, SqlColumnType.from_decl(col_type_str))
+            meta.table_name = tbl.clone()
+            cmap.insert(ascii_lower(col_name), meta)
+            tables.insert(tbl, cmap)
+        }
+    }
+}
+
+priv fn translate_truncate(sql: str) -> str {
+    let w1 = ascii_upper(nth_word(sql, 1u64))
+    let tbl = if w1 == "TABLE" { nth_word(sql, 2u64) } else { nth_word(sql, 1u64) }
+    "DELETE FROM $tbl"
+}
+
+/// Translates PostgreSQL and MySQL DML/query constructs into valid SQLite SQL.
+pub fn translate_dml_or_query(sql: str) -> str {
+    let s = replace_backticks_outside_strings(sql)
+    s = translate_on_duplicate_key_update(s)
+    s = translate_decode_and_unhex(s)
+    s = translate_point_exprs(s)
+    s = translate_array_literals(s)
+    s = translate_pg_casts(s)
+    s = translate_pg_positional_params(s)
+    s = translate_keywords_and_funcs(s)
+    s
+}
+
+/// Copies one single-quoted SQL string literal (handling `''` escapes) starting at `i` into `out`.
+/// Returns true if `sql.byte(i) == '\''` was consumed and `i` advanced past the closing quote.
+priv fn sql_copy_sq_literal(sql: str, mut i: u64, mut out: std.bytes.Bytes) -> bool {
+    let n = sql.len()
+    if i >= n || sql.byte(i) != '\'' {
+        return false
+    }
+    out.push_byte('\'')
+    i += 1u64
+    while i < n {
+        let b = sql.byte(i)
+        out.push_byte(b)
+        if b == '\'' {
+            if i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
+                out.push_byte('\'')
+                i += 2u64
+                continue
+            }
+            i += 1u64
+            return true
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Copies a single-quoted or double-quoted SQL literal starting at `i` into `out`.
+priv fn sql_copy_quoted_literal(sql: str, mut i: u64, mut out: std.bytes.Bytes) -> bool {
+    if sql_copy_sq_literal(sql, mut i, mut out) {
+        return true
+    }
+    let n = sql.len()
+    if i >= n || sql.byte(i) != '"' {
+        return false
+    }
+    out.push_byte('"')
+    i += 1u64
+    while i < n {
+        let b = sql.byte(i)
+        out.push_byte(b)
+        i += 1u64
+        if b == '"' {
+            return true
+        }
+    }
+    true
+}
+
+/// Replaces backtick-quoted identifiers with double-quoted identifiers outside single quotes.
+priv fn replace_backticks_outside_strings(sql: str) -> str {
+    let n = sql.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if sql_copy_sq_literal(sql, mut i, mut out) {
+            continue
+        }
+        let b = sql.byte(i)
+        out.push_byte(if b == '`' { '"' } else { b })
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Translates MySQL `ON DUPLICATE KEY UPDATE col = VALUES(col)` to SQLite `ON CONFLICT DO UPDATE SET col = excluded.col`.
+priv fn translate_on_duplicate_key_update(sql: str) -> str {
+    let low = ascii_lower(sql)
+    let pos = low.find("on duplicate key update") catch { std.NotFound { .. } => return sql.clone() }
+    let before = sql[0u64..pos]
+    let after = sql[(pos + 23u64)..sql.len()]
+    let rewritten = replace_values_fn_with_excluded(after)
+    "${before}ON CONFLICT DO UPDATE SET $rewritten"
+}
+
+priv fn replace_values_fn_with_excluded(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        if i + 7u64 <= n && starts_with_ascii_ci(s[i..n], "values(") {
+            let prev_ok = i == 0u64 || !is_sql_ident_char(s.byte(i - 1u64))
+            if prev_ok {
+                let close = find_matching_paren(s, i + 6u64)
+                if close < n {
+                    let col = s[(i + 7u64)..close].trim()
+                    out.push_str("excluded.")
+                    out.push_str(col)
+                    i = close + 1u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Translates `decode('HEX', 'hex')` (PostgreSQL) and `UNHEX('HEX')` (MySQL) into SQLite `X'HEX'`.
+priv fn translate_decode_and_unhex(sql: str) -> str {
+    let n = sql.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if sql_copy_sq_literal(sql, mut i, mut out) {
+            continue
+        }
+        let b = sql.byte(i)
+        let prev_ok = i == 0u64 || !is_sql_ident_char(sql.byte(i - 1u64))
+        if prev_ok && starts_with_ascii_ci(sql[i..n], "unhex(") {
+            let close = find_matching_paren(sql, i + 5u64)
+            if close < n {
+                let inner = sql[(i + 6u64)..close].trim()
+                if inner.len() >= 2u64 && inner.byte(0u64) == '\'' && inner.byte(inner.len() - 1u64) == '\'' {
+                    out.push_byte('X')
+                    out.push_str(inner)
+                    i = close + 1u64
+                    continue
+                }
+            }
+        }
+        if prev_ok && starts_with_ascii_ci(sql[i..n], "decode(") {
+            let close = find_matching_paren(sql, i + 6u64)
+            if close < n {
+                let inner = sql[(i + 7u64)..close].trim()
+                let args = split_top_level_commas(inner)
+                if args.len() == 2u64 {
+                    let arg0 = args[0].trim()
+                    let arg1 = ascii_lower(unquote_ident(args[1].trim()))
+                    if arg1 == "hex" && arg0.len() >= 2u64 && arg0.byte(0u64) == '\'' && arg0.byte(arg0.len() - 1u64) == '\'' {
+                        out.push_byte('X')
+                        out.push_str(arg0)
+                        i = close + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Matches `point(x, y)` or `point(x, y)::text` and returns the replacement and end offset.
+priv fn match_point_expr(sql: str, i: u64) -> Option<(str, u64)> {
+    let n = sql.len()
+    if i + 6u64 > n || !starts_with_ascii_ci(sql[i..n], "point(") {
+        return .None
+    }
+    let close = find_matching_paren(sql, i + 5u64)
+    if close >= n {
+        return .None
+    }
+    let inner = sql[(i + 6u64)..close].trim()
+    let args = split_top_level_commas(inner)
+    if args.len() != 2u64 {
+        return .None
+    }
+    let x_expr = args[0].trim()
+    let y_expr = args[1].trim()
+    let after_close = close + 1u64
+    if after_close + 6u64 <= n && starts_with_ascii_ci(sql[after_close..n], "::text") {
+        return .Some(("('(' || ($x_expr) || ',' || ($y_expr) || ')')", after_close + 6u64))
+    }
+    .Some(("'__SQL_UNSUPPORTED_TYPE__:point'", close + 1u64))
+}
+
+/// Translates PostgreSQL `point(x, y)::text` to `'(' || (x) || ',' || (y) || ')'`
+/// and raw `point(x, y)` to a tagged unsupported-type sentinel `'__SQL_UNSUPPORTED_TYPE__:point'`.
+/// Also tags unsupported result types (INTERVAL, MONEY, geometric types) as sentinels.
+priv fn translate_point_exprs(sql: str) -> str {
+    let n = sql.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32u64)
+    let i: u64 = 0u64
+    while i < n {
+        if sql_copy_sq_literal(sql, mut i, mut out) {
+            continue
+        }
+        let b = sql.byte(i)
+        let prev_ok = i == 0u64 || !is_sql_ident_char(sql.byte(i - 1u64))
+        if prev_ok {
+            if match_point_expr(sql, i) is .Some((replacement, end_pos)) {
+                out.push_str(replacement)
+                i = end_pos
+                continue
+            }
+            if match_unsupported_pg_type(sql, i) is .Some((tname, end_pos)) {
+                out.push_str("'__SQL_UNSUPPORTED_TYPE__:")
+                out.push_str(tname)
+                out.push_byte('\'')
+                i = end_pos
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Matches `<keyword> '<literal>'` and returns the position just past the closing quote.
+priv fn match_unsupported_typed_literal(sql: str, i: u64, keyword: str) -> Option<u64> {
+    let n = sql.len()
+    let klen = keyword.len()
+    if i + klen > n || !starts_with_ascii_ci(sql[i..n], keyword) {
+        return .None
+    }
+    let j = i + klen
+    if j < n && is_sql_ident_char(sql.byte(j)) {
+        return .None
+    }
+    while j < n && is_space(sql.byte(j)) {
+        j += 1u64
+    }
+    if j >= n || sql.byte(j) != '\'' {
+        return .None
+    }
+    j += 1u64
+    while j < n {
+        if sql.byte(j) == '\'' {
+            if j + 1u64 < n && sql.byte(j + 1u64) == '\'' {
+                j += 2u64
+                continue
+            }
+            return .Some(j + 1u64)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// Matches an unsupported PostgreSQL typed literal or a numeric `::money` cast at `i`.
+priv fn match_unsupported_pg_type(sql: str, i: u64) -> Option<(str, u64)> {
+    let names: Vec<str> = ["interval", "box", "circle", "line", "lseg", "path", "polygon"]
+    for name in names {
+        if match_unsupported_typed_literal(sql, i, name) is .Some(end_pos) {
+            return .Some((name.clone(), end_pos))
+        }
+    }
+    let n = sql.len()
+    let b = sql.byte(i)
+    let is_num_start = b == '-' || b == '+' || (b >= '0' && b <= '9')
+    if !is_num_start {
+        return .None
+    }
+    let j = i
+    if sql.byte(j) == '-' || sql.byte(j) == '+' {
+        j += 1u64
+    }
+    let saw_digit = false
+    while j < n && ((sql.byte(j) >= '0' && sql.byte(j) <= '9') || sql.byte(j) == '.') {
+        if sql.byte(j) != '.' {
+            saw_digit = true
+        }
+        j += 1u64
+    }
+    if !saw_digit {
+        return .None
+    }
+    let k = j
+    while k < n && is_space(sql.byte(k)) {
+        k += 1u64
+    }
+    if k + 2u64 > n || sql.byte(k) != ':' || sql.byte(k + 1u64) != ':' {
+        return .None
+    }
+    k += 2u64
+    while k < n && is_space(sql.byte(k)) {
+        k += 1u64
+    }
+    if k + 5u64 > n || !starts_with_ascii_ci(sql[k..n], "money") {
+        return .None
+    }
+    let after = k + 5u64
+    if after < n && is_sql_ident_char(sql.byte(after)) {
+        return .None
+    }
+    .Some(("money", after))
+}
+
+/// Translates PostgreSQL `ARRAY[e1, e2, ...]` literals into JSON-encoded array strings.
+priv fn translate_array_literals(sql: str) -> str {
+    let n = sql.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        if sql_copy_sq_literal(sql, mut i, mut out) {
+            continue
+        }
+        let b = sql.byte(i)
+        let prev_ok = i == 0u64 || !is_sql_ident_char(sql.byte(i - 1u64))
+        if prev_ok && starts_with_ascii_ci(sql[i..n], "array[") {
+            let close = find_outside_strings(sql, ']', i + 6u64)
+            if close < n {
+                let inner = sql[(i + 6u64)..close].trim()
+                let items = if inner.is_empty() { [] } else { split_top_level_commas(inner) }
+                let jbuf = std.bytes.Bytes.new()
+                jbuf.push_str("'__SQL_ARRAY__:[")
+                for k in 0u64..items.len() {
+                    if k > 0u64 {
+                        jbuf.push_byte(',')
+                    }
+                    let it = items[k].trim()
+                    if it.len() >= 2u64 && it.byte(0u64) == '\'' && it.byte(it.len() - 1u64) == '\'' {
+                        let raw = it[1u64..(it.len() - 1u64)].clone().replace("''", "'")
+                        let escaped = raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("'", "''")
+                        jbuf.push_byte('"')
+                        jbuf.push_str(escaped)
+                        jbuf.push_byte('"')
+                    } else {
+                        jbuf.push_str(ascii_lower(it))
+                    }
+                }
+                jbuf.push_str("]'")
+                out.push_str(std.bytes.Bytes.into_str_lossy(move jbuf))
+                i = close + 1u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Translates PostgreSQL `expr::type` casts cleanly into SQLite equivalents.
+priv fn translate_pg_casts(sql: str) -> str {
+    let n = sql.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        if sql_copy_quoted_literal(sql, mut i, mut out) {
+            continue
+        }
+        let b = sql.byte(i)
+        if b == ':' && i + 1u64 < n && sql.byte(i + 1u64) == ':' {
+            // Skip `::type[(n)][[]]` (SQLite dynamic typing handles values cleanly; for numeric/int/text casts we preserve semantics).
+            let j = i + 2u64
+            while j < n && is_space(sql.byte(j)) {
+                j += 1u64
+            }
+            while j < n && is_sql_ident_char(sql.byte(j)) {
+                j += 1u64
+            }
+            // Handle `double precision` / `character varying` / `timestamp with time zone`
+            let rest_low = ascii_lower(sql[j..n])
+            if rest_low.starts_with(" precision") {
+                j += 10u64
+            } else if rest_low.starts_with(" varying") {
+                j += 8u64
+            } else if rest_low.starts_with(" with time zone") {
+                j += 15u64
+            } else if rest_low.starts_with(" without time zone") {
+                j += 18u64
+            }
+            if j < n && sql.byte(j) == '(' {
+                let close = find_matching_paren(sql, j)
+                if close < n {
+                    j = close + 1u64
+                }
+            }
+            while j + 1u64 < n && sql.byte(j) == '[' && sql.byte(j + 1u64) == ']' {
+                j += 2u64
+            }
+            i = j
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Translates PostgreSQL `$1`, `$2`, ... positional placeholders into SQLite `?1`, `?2`, ...
+priv fn translate_pg_positional_params(sql: str) -> str {
+    let n = sql.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if sql_copy_quoted_literal(sql, mut i, mut out) {
+            continue
+        }
+        let b = sql.byte(i)
+        if b == '$' && i + 1u64 < n {
+            let nb = sql.byte(i + 1u64)
+            if nb >= '1' && nb <= '9' {
+                out.push_byte('?')
+                i += 1u64
+                while i < n && sql.byte(i) >= '0' && sql.byte(i) <= '9' {
+                    out.push_byte(sql.byte(i))
+                    i += 1u64
+                }
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Translates dialect-specific functions and boolean keywords outside quoted strings.
+priv fn translate_keywords_and_funcs(sql: str) -> str {
+    let n = sql.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        if sql_copy_quoted_literal(sql, mut i, mut out) {
+            continue
+        }
+        let b = sql.byte(i)
+        if is_sql_ident_start(b) {
+            let start = i
+            while i < n && is_sql_ident_char(sql.byte(i)) {
+                i += 1u64
+            }
+            let word = sql[start..i]
+            let up = ascii_upper(word)
+            // Handle `now()` / `current_timestamp()` / `current_date()`
+            if (up == "NOW" || up == "CURRENT_TIMESTAMP") && i + 1u64 < n && sql.byte(i) == '(' && sql.byte(i + 1u64) == ')' {
+                out.push_str("CURRENT_TIMESTAMP")
+                i += 2u64
+                continue
+            }
+            if up == "CURRENT_DATE" && i + 1u64 < n && sql.byte(i) == '(' && sql.byte(i + 1u64) == ')' {
+                out.push_str("CURRENT_DATE")
+                i += 2u64
+                continue
+            }
+            if up == "ILIKE" {
+                out.push_str("LIKE")
+                continue
+            }
+            if up == "STRING_AGG" {
+                out.push_str("GROUP_CONCAT")
+                continue
+            }
+            if up == "TRUE" {
+                out.push_byte('1')
+                continue
+            }
+            if up == "FALSE" {
+                out.push_byte('0')
+                continue
+            }
+            out.push_str(word)
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn replace_word_ci(s: str, word: str, replacement: str) -> str {
+    let n = s.len()
+    let wlen = word.len()
+    if wlen == 0u64 {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if i + wlen <= n && starts_with_ascii_ci(s[i..n], word) {
+            let prev_ok = i == 0u64 || !is_sql_ident_char(s.byte(i - 1u64))
+            let next_ok = i + wlen == n || !is_sql_ident_char(s.byte(i + wlen))
+            if prev_ok && next_ok {
+                out.push_str(replacement)
+                i += wlen
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn skip_sql_quoted(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let quote = s.byte(start)
+    let i = start + 1u64
+    while i < n {
+        let b = s.byte(i)
+        if b == quote {
+            if quote == '\'' && i + 1u64 < n && s.byte(i + 1u64) == '\'' {
+                i += 2u64
+                continue
+            }
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn find_outside_strings(s: str, target: u8, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if b == '\'' || b == '"' {
+            i = skip_sql_quoted(s, i)
+            continue
+        }
+        if b == target {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn find_matching_paren(s: str, open_pos: u64) -> u64 {
+    let n = s.len()
+    let i = open_pos
+    let depth: i64 = 0i64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\'' || b == '"' {
+            i = skip_sql_quoted(s, i)
+            continue
+        }
+        if b == '(' {
+            depth += 1i64
+        } else if b == ')' {
+            depth -= 1i64
+            if depth == 0i64 {
+                return i
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn split_top_level_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    let depth: i64 = 0i64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\'' || b == '"' {
+            i = skip_sql_quoted(s, i)
+            continue
+        }
+        if b == '(' || b == '[' {
+            depth += 1i64
+        } else if b == ')' || b == ']' {
+            if depth > 0i64 {
+                depth -= 1i64
+            }
+        } else if b == ',' && depth == 0i64 {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start <= n {
+        out.push(s[start..n].clone())
+    }
+    out
+}
+
