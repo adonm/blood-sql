@@ -1,0 +1,594 @@
+/// Tests for pg_server TLS bundle generation, pure helpers, TCP PostgreSQL serving, and relay.
+namespace pg_server
+
+const TEST_NOW_MS: i64 = 1_767_052_800_000i64
+
+priv fn test_listener(port: u16) -> pg_wire.PgListenerConfig {
+    pg_wire.PgListenerConfig {
+        port,
+        db_key: "db-1",
+        endpoint_host: "127.0.0.1",
+        extra_hosts: ["localhost"],
+        engine: "postgres",
+        master_user: "admin",
+        master_password: "secret-pass",
+        iam_enabled: false,
+        force_ssl: false,
+        logical_replication: false,
+        is_reader: false,
+        aws_region: "us-east-1",
+        account_id: "000000000000",
+    }
+}
+
+priv fn build_pg_ssl_request() -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_be(8u32)
+    b.push_u32_be(80877103u32)
+    b
+}
+
+priv fn build_pg_startup(user: str, database: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(196608u32)
+    body.push_str("user")
+    body.push_byte(0u8)
+    body.push_str(user)
+    body.push_byte(0u8)
+    body.push_str("database")
+    body.push_byte(0u8)
+    body.push_str(database)
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    let out: Vec<u8> = []
+    out.push_u32_be(4u32 + body.len().to_u32())
+    for i in 0u64..body.len() {
+        out.push_byte(body[i])
+    }
+    out
+}
+
+priv fn build_pg_password(pwd: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte('p')
+    out.push_u32_be(4u32 + pwd.len().to_u32() + 1u32)
+    out.push_str(pwd)
+    out.push_byte(0u8)
+    out
+}
+
+priv fn build_pg_query(sql: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte('Q')
+    out.push_u32_be(4u32 + sql.len().to_u32() + 1u32)
+    out.push_str(sql)
+    out.push_byte(0u8)
+    out
+}
+
+priv fn has_pg_tag(bytes: [u8], want: u8) -> bool {
+    let i: u64 = 0u64
+    let n = bytes.len()
+    while i + 5u64 <= n {
+        let tag = bytes[i]
+        let len = (((bytes[i + 1u64].to_u32()) << 24u32)
+            | ((bytes[i + 2u64].to_u32()) << 16u32)
+            | ((bytes[i + 3u64].to_u32()) << 8u32)
+            | (bytes[i + 4u64].to_u32())).to_u64()
+        if len < 4u64 || i + 1u64 + len > n {
+            break
+        }
+        if tag == want {
+            return true
+        }
+        i += 1u64 + len
+    }
+    false
+}
+
+priv fn recv_until_tag(fd: std.os.Fd, mut acc: Vec<u8>, want: u8) -> bool needs { std.sys.Net } {
+    if has_pg_tag(acc, want) {
+        return true
+    }
+    for _ in 0u64..128u64 {
+        let chunk = std.bytes.Bytes.with_capacity(8192u64)
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, 8192u64)
+        match got {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                for b in chunk.view_of() {
+                    acc.push(b)
+                }
+                if has_pg_tag(acc, want) {
+                    return true
+                }
+            },
+            .Err(_) => return false,
+        }
+    }
+    false
+}
+
+priv fn recv_some(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } {
+    let out: Vec<u8> = []
+    for _ in 0u64..64u64 {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, 4096u64)
+        match got {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                for b in chunk.view_of() {
+                    out.push(b)
+                }
+                if !out.is_empty() {
+                    break
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
+priv fn connect_retry(port: u16) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001u32 }, port }
+    let .Ok(wait_poll) = (try std.sys.Poll.open()) else {
+        return .None
+    }
+    defer { match try std.sys.Poll.close(mut wait_poll) { .Ok(_) => (), .Err(_) => () } }
+    let wait_evs: Vec<std.sys.PollEvent> = []
+    for _ in 0u64..200u64 {
+        let res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(
+            addr,
+            .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 }),
+        )
+        match move res {
+            .Ok(fd) => return .Some(move fd),
+            .Err(_) => {
+                wait_evs.clear()
+                match try std.sys.Poll.wait(mut wait_poll, mut wait_evs, .Some(5_000_000u64)) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            },
+        }
+    }
+    .None
+}
+
+priv fn alloc_port() -> u16 needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001u32 }, port: 0u16 }
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 16i32,
+        v6_only: .None,
+    }
+    let res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(addr, opts)
+    match move res {
+        .Ok(fd) => {
+            let p = match try std.sys.Net.local_port(fd) { .Ok(port) => port, .Err(_) => 0u16 }
+            match try std.sys.Net.close(move fd) { .Ok(_) => (), .Err(_) => () }
+            p
+        },
+        .Err(_) => 0u16,
+    }
+}
+
+test "TLS bundle generation and pure helpers" {
+    let ca = generate_local_ca(0xCAFE_BABEu64, TEST_NOW_MS) catch { _ => {
+        assert false
+        return
+    } }
+    assert ca.ca_pem.contains("BEGIN CERTIFICATE")
+    assert ca.identities.len() == 3u64
+    assert ca.identities[0u64].names[0u64] == "localhost"
+    assert ca.identities[1u64].names[0u64] == "host.docker.internal"
+    assert ca.identities[2u64].names[0u64] == "host.containers.internal"
+
+    let ts = build_tls_server(ca) catch { _ => {
+        assert false
+        return
+    } }
+    ts.close()
+
+    assert parse_bind_ipv4("127.0.0.1") == 0x7F00_0001u32
+    assert parse_bind_ipv4("localhost") == 0x7F00_0001u32
+    assert parse_bind_ipv4("0.0.0.0") == 0u32
+    assert parse_bind_ipv4("10.0.0.5") == 0x0A00_0005u32
+    assert parse_bind_ipv4("not-an-ip") == 0u32
+
+    let empty_creds: Map<str, str> = Map.new()
+    let req = pg_wire.PgProxyConnectRequest {
+        listener: test_listener(5432u16),
+        user: "admin",
+        password: "pw",
+        database: "app",
+        startup_params: [("application_name", "t")],
+        is_iam_token: false,
+        wants_replication: false,
+        nonce_seed: 0u64,
+    }
+    let startup = relay_startup_frame(req)
+    assert startup.len() > 8u64
+    assert relay_read_u32_be(startup, 0u64).to_u64() == startup.len()
+    let pwd = relay_password_frame("pw")
+    assert pwd[0u64] == 'p' && relay_read_u32_be(pwd, 1u64) == 7u32
+    let _ = empty_creds
+}
+
+test "pg_server TCP startup auth simple query and TLS upgrade" {
+    let mem = pg_wire.MemoryPgBackendHandle.new()
+    defer pg_wire.MemoryPgBackendHandle.release(move mem)
+    let ca = generate_local_ca(77u64, TEST_NOW_MS) catch { _ => {
+        assert false
+        return
+    } }
+
+    provide { std.sys.Host, std.tasks.PoolTasks, pg_wire.PgBackend.Memory(move mem.inner.share()) } {
+        let port = alloc_port()
+        assert port > 0u16
+        let listener = test_listener(port)
+        mem.set_listener(listener)
+        let cols: Vec<sql_dialect.SqlColMeta> = [sql_dialect.SqlColMeta.simple("one", .Int4)]
+        mem.set_result("SELECT 1", pg_wire.SqlQueryResult {
+            columns: cols,
+            rows: [[pg_wire.SqlValue.Int(1i64)]],
+            rows_affected: 1i64,
+            last_insert_rowid: 0i64,
+            command_tag: "SELECT 1",
+            returns_rows: true,
+        })
+
+        let srv = BoundPgServer.new("127.0.0.1", ca, Map.new())
+        let srv_box = std.sync.Mutex.new<Option<BoundPgServer>>(.Some(move srv))
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        scope {
+            let t_srv = fork {
+                let taken = srv_box.with({ mut opt => std.mem.replace(mut opt, .None) })
+                if move taken is .Some(s) {
+                    s.run(cancel)
+                }
+            }
+            defer {
+                cancel.cancel()
+                t_srv.join_ok()
+                if move (std.sync.Mutex.into_inner(move srv_box)) is .Some(unstarted) {
+                    unstarted.close()
+                }
+            }
+
+            let .Some(fd) = connect_retry(port) else {
+                assert false
+                return
+            }
+            defer { match try std.sys.Net.close(move fd) { .Ok(_) => (), .Err(_) => () } }
+
+            let acc: Vec<u8> = []
+            assert (try std.sys.Net.send(fd, build_pg_startup("admin", "appdb"))) is .Ok(_)
+            assert recv_until_tag(fd, mut acc, 'R')
+            assert (try std.sys.Net.send(fd, build_pg_password("secret-pass"))) is .Ok(_)
+            assert recv_until_tag(fd, mut acc, 'Z')
+
+            let qacc: Vec<u8> = []
+            assert (try std.sys.Net.send(fd, build_pg_query("SELECT 1"))) is .Ok(_)
+            assert recv_until_tag(fd, mut qacc, 'Z')
+            let qtxt = std.text.from_utf8_lossy(qacc)
+            assert qtxt.contains("SELECT 1") && qtxt.contains("one")
+        }
+    }
+}
+
+test "pg_server RawTcp bidirectional relay loop" {
+    let mem = pg_wire.MemoryPgBackendHandle.new()
+    defer pg_wire.MemoryPgBackendHandle.release(move mem)
+    let ca = generate_local_ca(88u64, TEST_NOW_MS) catch { _ => {
+        assert false
+        return
+    } }
+
+    provide { std.sys.Host, std.tasks.PoolTasks, pg_wire.PgBackend.Memory(move mem.inner.share()) } {
+        // Mock raw backend on an ephemeral loopback port.
+        let bind_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001u32 }, port: 0u16 }
+        let opts = std.sys.ListenOptions {
+            reuse_addr: true,
+            reuse_port: false,
+            backlog: 16i32,
+            v6_only: .None,
+        }
+        let .Ok(backend_ln) = (try std.sys.Net.listen(bind_addr, opts)) else {
+            assert false
+            return
+        }
+        let backend_port = match try std.sys.Net.local_port(backend_ln) { .Ok(p) => p, .Err(_) => 0u16 }
+        assert backend_port > 0u16
+        let backend_box = std.sync.Mutex.new<Option<std.os.Fd>>(.Some(move backend_ln))
+
+        let relay_port = alloc_port()
+        assert relay_port > 0u16
+        let rlistener = test_listener(relay_port)
+        rlistener.proxy_protocol = .RawTcp
+        rlistener.backend_host_ip = 0x7F00_0001u32
+        rlistener.backend_port = backend_port
+        mem.set_listener(rlistener)
+
+        let srv = BoundPgServer.new("127.0.0.1", ca, Map.new())
+        let srv_box = std.sync.Mutex.new<Option<BoundPgServer>>(.Some(move srv))
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        scope {
+            let t_backend = fork {
+                let taken = backend_box.with({ mut opt => std.mem.replace(mut opt, .None) })
+                if move taken is .Some(ln_fd) {
+                    defer { match try std.sys.Net.close(move ln_fd) { .Ok(_) => (), .Err(_) => () } }
+                    let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(ln_fd)
+                    if move acc is .Ok(cfd) {
+                        defer { match try std.sys.Net.close(move cfd) { .Ok(_) => (), .Err(_) => () } }
+                        let chunk = std.bytes.Bytes.with_capacity(1024u64)
+                        match try std.sys.Net.recv_upto(cfd, mut chunk, 1024u64) {
+                            .Ok(n) => {
+                                if n > 0u64 {
+                                    let reply = std.bytes.Bytes.with_capacity(6u64 + n)
+                                    reply.push_str("ECHO:")
+                                    reply.push_bytes(chunk.view_of())
+                                    match try std.sys.Net.send(cfd, reply.view_of()) { .Ok(_) => (), .Err(_) => () }
+                                }
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                }
+            }
+            let t_srv = fork {
+                let taken = srv_box.with({ mut opt => std.mem.replace(mut opt, .None) })
+                if move taken is .Some(s) {
+                    s.run(cancel)
+                }
+            }
+            defer {
+                cancel.cancel()
+                t_srv.join_ok()
+                t_backend.join_ok()
+                if move (std.sync.Mutex.into_inner(move srv_box)) is .Some(unstarted) {
+                    unstarted.close()
+                }
+                if move (std.sync.Mutex.into_inner(move backend_box)) is .Some(unstarted_fd) {
+                    match try std.sys.Net.close(move unstarted_fd) { .Ok(_) => (), .Err(_) => () }
+                }
+            }
+
+            let .Some(cfd) = connect_retry(relay_port) else {
+                assert false
+                return
+            }
+            defer { match try std.sys.Net.close(move cfd) { .Ok(_) => (), .Err(_) => () } }
+            assert (try std.sys.Net.send(cfd, std.bytes.of_str("ping-raw"))) is .Ok(_)
+            let got = recv_some(cfd)
+            let txt = std.text.from_utf8_lossy(got)
+            assert txt == "ECHO:ping-raw"
+        }
+    }
+}
+
+priv fn tls_send_plain(mut sess: tls.Session, fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    if data.is_empty() {
+        return true
+    }
+    let sealed = std.bytes.Bytes.with_capacity(tls.sealed_len(data.len()))
+    match sess.seal(data, mut sealed) {
+        .Ok(_) => {
+            match try std.sys.Net.send(fd, sealed.view_of()) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn tls_recv_until_tag(
+    mut sess: tls.Session,
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    mut acc: Vec<u8>,
+    want: u8,
+) -> bool needs { std.sys.Net } {
+    if has_pg_tag(acc, want) {
+        return true
+    }
+    for _ in 0u64..256u64 {
+        let plain = std.bytes.Bytes.new()
+        let ctrl = std.bytes.Bytes.new()
+        let open_res: Result<tls.Opened, tls.Error> = try sess.open(mut rx, mut plain, mut ctrl)
+        if !ctrl.is_empty() {
+            match try std.sys.Net.send(fd, ctrl.view_of()) {
+                .Ok(_) => (),
+                .Err(_) => return false,
+            }
+            ctrl.clear()
+        }
+        match open_res {
+            .Ok(opened) => match opened {
+                .NeedMore => {
+                    if !plain.is_empty() {
+                        for b in plain.view_of() { acc.push(b) }
+                        if has_pg_tag(acc, want) { return true }
+                    }
+                    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+                    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, 8192u64)
+                    match got {
+                        .Ok(n) => {
+                            if n == 0u64 { return false }
+                            rx.push_bytes(chunk.view_of())
+                        },
+                        .Err(_) => return false,
+                    }
+                },
+                .Data | .Handled => {
+                    if !plain.is_empty() {
+                        for b in plain.view_of() { acc.push(b) }
+                        if has_pg_tag(acc, want) { return true }
+                    }
+                },
+                .PeerClosed => {
+                    if !plain.is_empty() {
+                        for b in plain.view_of() { acc.push(b) }
+                        if has_pg_tag(acc, want) { return true }
+                    }
+                    return false
+                },
+            },
+            .Err(_) => return false,
+        }
+    }
+    false
+}
+
+test "pg_server TLS 1.3 upgrade handshake and encrypted query" {
+    let mem = pg_wire.MemoryPgBackendHandle.new()
+    defer pg_wire.MemoryPgBackendHandle.release(move mem)
+    let ca = generate_local_ca(99u64, TEST_NOW_MS) catch { _ => {
+        assert false
+        return
+    } }
+    let ca_pem = ca.ca_pem.clone()
+
+    provide { std.sys.Host, std.tasks.PoolTasks, pg_wire.PgBackend.Memory(move mem.inner.share()) } {
+        let port = alloc_port()
+        assert port > 0u16
+        let listener = test_listener(port)
+        listener.force_ssl = true
+        mem.set_listener(listener)
+        let cols: Vec<sql_dialect.SqlColMeta> = [sql_dialect.SqlColMeta.simple("one", .Int4)]
+        mem.set_result("SELECT 1", pg_wire.SqlQueryResult {
+            columns: cols,
+            rows: [[pg_wire.SqlValue.Int(1i64)]],
+            rows_affected: 1i64,
+            last_insert_rowid: 0i64,
+            command_tag: "SELECT 1",
+            returns_rows: true,
+        })
+
+        let srv = BoundPgServer.new("127.0.0.1", ca, Map.new())
+        let srv_box = std.sync.Mutex.new<Option<BoundPgServer>>(.Some(move srv))
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        scope {
+            let t_srv = fork {
+                let taken = srv_box.with({ mut opt => std.mem.replace(mut opt, .None) })
+                if move taken is .Some(s) {
+                    s.run(cancel)
+                }
+            }
+            defer {
+                cancel.cancel()
+                t_srv.join_ok()
+                if move (std.sync.Mutex.into_inner(move srv_box)) is .Some(unstarted) {
+                    unstarted.close()
+                }
+            }
+
+            // Plaintext startup rejected by force_ssl before TLS.
+            {
+                let .Some(pfd) = connect_retry(port) else {
+                    assert false
+                    return
+                }
+                defer { match try std.sys.Net.close(move pfd) { .Ok(_) => (), .Err(_) => () } }
+                assert (try std.sys.Net.send(pfd, build_pg_startup("admin", "appdb"))) is .Ok(_)
+                let pacc: Vec<u8> = []
+                assert recv_until_tag(pfd, mut pacc, 'E')
+                assert std.text.from_utf8_lossy(pacc).contains("28000")
+            }
+
+            // SSLRequest -> 'S', then TLS 1.3 handshake, then encrypted startup/auth/query.
+            let .Some(fd) = connect_retry(port) else {
+                assert false
+                return
+            }
+            defer { match try std.sys.Net.close(move fd) { .Ok(_) => (), .Err(_) => () } }
+            assert (try std.sys.Net.send(fd, build_pg_ssl_request())) is .Ok(_)
+            let ssl_reply = std.bytes.Bytes.with_capacity(16u64)
+            for _ in 0u64..16u64 {
+                let chunk = std.bytes.Bytes.with_capacity(16u64)
+                match try std.sys.Net.recv_upto(fd, mut chunk, 16u64) {
+                    .Ok(n) => {
+                        if n > 0u64 {
+                            ssl_reply.push_bytes(chunk.view_of())
+                            break
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+            assert ssl_reply.len() == 1u64 && ssl_reply.view_of()[0] == 'S'
+
+            let .Ok(roots) = (try tls.TrustStore.from_pem(std.bytes.of_str(ca_pem))) else {
+                assert false
+                return
+            }
+            let ccfg = tls.ClientConfig {
+                server_name: tls.ServerName.Dns { name: "localhost" },
+                roots: move roots,
+                alpn: [],
+                sig_schemes: [],
+            }
+            let hs = tls.TlsHandshake.client(move ccfg, [0x5Au8; 32], std.time.Timestamp { ns: TEST_NOW_MS * 1_000_000i64 })
+            let rx = std.bytes.Bytes.new()
+            let tx = std.bytes.Bytes.new()
+            let hs_opt: Option<tls.TlsHandshake> = .Some(move hs)
+            let sess_opt: Option<tls.Session> = .None
+            for _ in 0u64..64u64 {
+                let cur_hs = std.mem.replace(mut hs_opt, .None)
+                let .Some(active_hs) = move cur_hs else { break }
+                let step_res: Result<tls.Progress, tls.Error> = try active_hs.step(mut rx, mut tx)
+                if !tx.is_empty() {
+                    match try std.sys.Net.send(fd, tx.view_of()) { .Ok(_) => (), .Err(_) => () }
+                    tx.clear()
+                }
+                match move step_res {
+                    .Ok(.NeedMore { hs: next_hs }) => {
+                        let prev = std.mem.replace(mut hs_opt, .Some(move next_hs))
+                        if move prev is .Some(old_hs) { let _ = old_hs.abort() }
+                        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+                        match try std.sys.Net.recv_upto(fd, mut chunk, 4096u64) {
+                            .Ok(n) => {
+                                if n == 0u64 { break }
+                                rx.push_bytes(chunk.view_of())
+                            },
+                            .Err(_) => break,
+                        }
+                    },
+                    .Ok(.Established { session, peer: _ }) => {
+                        let prev = std.mem.replace(mut sess_opt, .Some(move session))
+                        if move prev is .Some(old_s) { old_s.abort() }
+                        break
+                    },
+                    .Err(_) => break,
+                }
+            }
+            if move hs_opt is .Some(rem_hs) { let _ = rem_hs.abort() }
+            let .Some(sess) = move sess_opt else {
+                assert false
+                return
+            }
+            defer sess.abort()
+
+            assert tls_send_plain(mut sess, fd, build_pg_startup("admin", "appdb"))
+            let acc: Vec<u8> = []
+            assert tls_recv_until_tag(mut sess, fd, mut rx, mut acc, 'R')
+            assert tls_send_plain(mut sess, fd, build_pg_password("secret-pass"))
+            assert tls_recv_until_tag(mut sess, fd, mut rx, mut acc, 'Z')
+            acc.clear()
+            assert tls_send_plain(mut sess, fd, build_pg_query("SELECT 1"))
+            assert tls_recv_until_tag(mut sess, fd, mut rx, mut acc, 'Z')
+            assert std.text.from_utf8_lossy(acc).contains("SELECT 1")
+        }
+    }
+}
+

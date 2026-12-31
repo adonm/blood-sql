@@ -1,0 +1,207 @@
+/// Core PostgreSQL v3 wire protocol, SQL result, listener config, and backend service types.
+namespace pg_wire
+
+/// Input specification for signing an AWS-SDK-compatible RDS IAM auth token (useful for tests/tools).
+@derive(Eq, Show)
+pub struct RdsIamTokenSpec {
+    pub host: str,
+    pub port: u16,
+    pub db_user: str,
+    pub aws_region: str,
+    pub access_key_id: str,
+    pub secret_access_key: str,
+    pub amz_date: str,
+    pub expires_seconds: i64,
+    pub unsigned_payload: bool,
+}
+
+/// Wire proxy protocol mode used by the multi-port DB TCP/TLS server for a listener.
+@derive(Copy, Eq, Show)
+pub enum DbProxyProtocol {
+    Postgres,
+    RawTcp,
+    TlsTcp,
+}
+
+/// Live listener metadata used by the PostgreSQL v3 wire server, raw/TLS TCP relay, and auth validator.
+@derive(Eq, Show)
+pub struct PgListenerConfig {
+    pub port: u16,
+    pub db_key: str,
+    pub endpoint_host: str,
+    pub extra_hosts: Vec<str>,
+    pub engine: str,
+    pub master_user: str,
+    pub master_password: str,
+    pub iam_enabled: bool,
+    pub force_ssl: bool,
+    pub logical_replication: bool,
+    pub is_reader: bool,
+    pub aws_region: str,
+    pub account_id: str,
+    pub backend_host_ip: u32 = 0u32,
+    pub backend_port: u16 = 0u16,
+    pub backend_admin_user: str = "",
+    pub backend_admin_password: str = "",
+    pub default_db_name: str = "postgres",
+    pub proxy_protocol: DbProxyProtocol = .Postgres,
+}
+
+/// Request from the PostgreSQL v3 proxy to authenticate and connect to a live backend.
+@derive(Eq, Show)
+pub struct PgProxyConnectRequest {
+    pub listener: PgListenerConfig,
+    pub user: str,
+    pub password: str,
+    pub database: str,
+    pub startup_params: Vec<(str, str)>,
+    pub is_iam_token: bool,
+    pub wants_replication: bool,
+    pub nonce_seed: u64,
+}
+
+/// Request details for PostgreSQL connection authentication.
+@derive(Eq, Show)
+pub struct PgAuthRequest {
+    pub db_key: str,
+    pub user: str,
+    pub password: str,
+    pub is_iam_token: bool,
+    pub wants_replication: bool,
+}
+
+/// Result of authenticating a PostgreSQL client connection.
+@derive(Eq, Show)
+pub enum PgAuthDecision {
+    Allowed { effective_user: str },
+    PasswordFailed { message: str },
+    PamFailed { message: str },
+}
+
+/// Typed SQL parameter or cell value.
+@derive(Eq, Show)
+pub enum SqlValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(str),
+    Blob(Vec<u8>),
+    Array(Vec<SqlValue>),
+    Unsupported(str),
+}
+
+/// Result of executing a SQL statement against a backend engine.
+@derive(Eq, Show)
+pub struct SqlQueryResult {
+    pub columns: Vec<sql_dialect.SqlColMeta>,
+    pub rows: Vec<Vec<SqlValue>>,
+    pub rows_affected: i64,
+    pub last_insert_rowid: i64,
+    pub command_tag: str,
+    pub returns_rows: bool,
+}
+
+/// Structured SQL execution error with PostgreSQL SQLSTATE code.
+@derive(Eq, Show)
+pub struct SqlExecError {
+    pub sqlstate: str,
+    pub message: str,
+}
+
+/// Phase of a PostgreSQL v3 connection state machine.
+@derive(Copy, Eq, Show)
+pub enum PgConnPhase {
+    Startup,
+    AwaitingPassword,
+    Ready,
+    Relay,
+    Closed,
+}
+
+/// Prepared statement stored during Extended Query protocol (`Parse`).
+@derive(Eq, Show)
+pub struct PgPreparedStmt {
+    pub name: str,
+    pub sql: str,
+    pub param_oids: Vec<u32>,
+}
+
+/// Bound portal stored during Extended Query protocol (`Bind`).
+@derive(Eq, Show)
+pub struct PgPortal {
+    pub name: str,
+    pub stmt_name: str,
+    pub sql: str,
+    pub params: Vec<SqlValue>,
+    pub cached_result: Option<SqlQueryResult>,
+}
+
+/// Output of one step of `PgConnState.process_bytes`.
+@derive(Eq, Show)
+pub struct PgStepResult {
+    pub out_bytes: Vec<u8>,
+    pub upgrade_tls: bool,
+    pub close_conn: bool,
+    pub relay_connect: Option<PgProxyConnectRequest>,
+}
+
+/// Pure-Blood PostgreSQL v3 wire protocol connection state machine.
+pub struct PgConnState {
+    pub listener: PgListenerConfig,
+    pub phase: PgConnPhase,
+    pub is_tls: bool,
+    pub user: str,
+    pub database: str,
+    pub startup_params: Vec<(str, str)>,
+    pub wants_replication: bool,
+    pub in_tx: bool,
+    pub tx_failed: bool,
+    pub backend_pid: u32,
+    pub backend_secret: u32,
+    pub recv_buf: Vec<u8>,
+    pub prepared: Map<str, PgPreparedStmt>,
+    pub portals: Map<str, PgPortal>,
+}
+
+/// Shareable service seam decoupling the PostgreSQL wire state machine from any SQL engine or auth store.
+/// Implement this via a `layer` to serve an embedded engine, a remote database, or a test fake.
+pub shareable service PgBackend {
+    /// Returns all currently active listener configurations (used by `pg_server`).
+    fn list_listeners() -> Vec<PgListenerConfig> {
+        []
+    }
+
+    /// Looks up the latest listener configuration for `port`.
+    fn get_listener(port: u16) -> Option<PgListenerConfig> {
+        let _ = port
+        .None
+    }
+
+    /// Authenticates a PostgreSQL client after the wire layer has verified any IAM token signature.
+    fn check_pg_auth(listener: PgListenerConfig, req: PgAuthRequest) -> PgAuthDecision {
+        let _ = listener
+        PgAuthDecision.Allowed { effective_user: req.user.clone() }
+    }
+
+    /// Executes one SQL statement against `db_key` on behalf of `user`/`database`.
+    fn execute_sql(
+        db_key: str,
+        sql: str,
+        params: Vec<SqlValue>,
+        user: str,
+        database: str,
+        is_reader: bool,
+    ) -> Result<SqlQueryResult, SqlExecError> {
+        let _ = db_key
+        let _ = sql
+        let _ = params
+        let _ = user
+        let _ = database
+        let _ = is_reader
+        .Err(SqlExecError {
+            sqlstate: "0A000",
+            message: "no PgBackend SQL engine configured",
+        })
+    }
+}

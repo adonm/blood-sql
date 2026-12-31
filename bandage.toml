@@ -1,5 +1,5 @@
-# Independent sibling library packages (no inter-package dependencies).
-public_packages = ["chargewire", "quack_wire", "sqlparser"]
+# Public library packages.
+public_packages = ["chargewire", "pg_server", "pg_wire", "quack_wire", "sqlparser"]
 
 [rules]
 new-access = "warn"

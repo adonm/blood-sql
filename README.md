@@ -11,6 +11,8 @@ Pure-[Blood](https://github.com/anomalyco/blood) SQL parser and database wire pr
 | `sqlparser` | [`pkg/sqlparser`](pkg/sqlparser) | `[]` | none | DuckDB 2.0 & PostgreSQL-dialect SQL lexer, flat arena AST (`AstArena`), and parser |
 | `quack_wire` | [`pkg/quack_wire`](pkg/quack_wire) | `[]` | none | DuckDB Quack v3 binary RPC & `StorageVersion::V2_0_0` columnar `DataChunk` wire codec |
 | `sql_dialect` | [`pkg/sql_dialect`](pkg/sql_dialect) | `[]` | none | PostgreSQL/MySQL → SQLite dialect translation, column type metadata, and statement helpers |
+| `pg_wire` | [`pkg/pg_wire`](pkg/pg_wire) | `[]` | `sql_dialect` (workspace) | PostgreSQL v3 wire protocol codec, connection state machine, RDS IAM SigV4 auth, and `PgBackend` service + in-memory fake |
+| `pg_server` | [`pkg/pg_server`](pkg/pg_server) | `[.Clock, .Fs, .Net]` | `pg_wire` (workspace), `tls` (`.Blood`) | Multi-port PostgreSQL v3 TCP + TLS 1.3 server and transparent TCP/TLS relay loop |
 | `chargewire` | [`pkg/chargewire`](pkg/chargewire) | `[.Clock, .Random]` | `arrow` (`.Blood`) | Chargewire 1.0 (Spec 2.7.1) HTTP / Apache Arrow IPC SQL & ADBC server protocol library |
 
 ## Installation
@@ -80,6 +82,33 @@ deps: [
 ]
 ```
 
+### `pg_wire`
+
+```blood
+deps: [
+    Dep {
+        name: "sql_dialect"
+        source: .Git { url: "https://github.com/adonm/blood-sql.git", tag: "v0.2.0", path: "pkg/sql_dialect" }
+    }
+    Dep {
+        name: "pg_wire"
+        source: .Git { url: "https://github.com/adonm/blood-sql.git", tag: "v0.2.0", path: "pkg/pg_wire" }
+    }
+]
+```
+
+### `pg_server`
+
+```blood
+deps: [
+    Dep {
+        name: "pg_server"
+        source: .Git { url: "https://github.com/adonm/blood-sql.git", tag: "v0.2.0", path: "pkg/pg_server" }
+        caps: [.Clock, .Fs, .Net]
+    }
+]
+```
+
 ## Overview
 
 ### `pkg/sqlparser` (`namespace sqlparser`)
@@ -100,6 +129,18 @@ deps: [
 - **DDL/DML translation**: PostgreSQL/MySQL DDL and DML/query rewriting to SQLite, including `SERIAL`, `ON DUPLICATE KEY UPDATE`, `UNHEX`, `ARRAY[...]`, `point(...)`, and placeholders.
 - **Column metadata**: `SqlColumnType` (PostgreSQL OIDs, JDBC types, engine type names) and `SqlColMeta` tracked from DDL and query expressions.
 - **Entrypoints**: `translate_create_table`, `translate_dml_or_query`, `SqlColumnType.from_decl`.
+
+### `pkg/pg_wire` (`namespace pg_wire`)
+
+- **PostgreSQL v3 connection state machine**: `SSLRequest`/TLS upgrade signal, `CancelRequest`, `StartupMessage`, cleartext password / RDS IAM validation, `force_ssl`, Simple Query and Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`), row descriptions/data rows, command complete, errors, transaction state, and `IDENTIFY_SYSTEM`.
+- **RDS IAM SigV4**: `RdsIamTokenSpec`, `sign_rds_iam_token`, and `validate_rds_iam_token` with inlined pure SigV4/SHA-256/query/date helpers (no `floci_core` dependency).
+- **Injectable backend + test fake**: `pub shareable service PgBackend` (`list_listeners`, `get_listener`, `check_pg_auth`, `execute_sql`) and deterministic `PgBackend.Memory` / `MemoryPgBackendHandle`; shared wire/result/config types including `PgListenerConfig`, `PgProxyConnectRequest`, `PgAuthRequest`, `PgAuthDecision`, `SqlValue`, `SqlQueryResult`, `SqlExecError`, and `build_pg_error_frame`.
+
+### `pkg/pg_server` (`namespace pg_server`)
+
+- **Multi-port TCP + TLS 1.3 server**: `BoundPgServer` binds every port from `PgBackend.list_listeners()`, accepts clients, upgrades `SSLRequest` in place to TLS 1.3 (official Blood `tls` package), and runs the PostgreSQL wire protocol through `PgBackend`.
+- **Generic TLS bundle**: `CaBundle` / `TlsIdentity` accept PEM chain/key pairs, `build_tls_server` builds a `tls.TlsServer`, and `generate_local_ca` produces a deterministic pure-Blood P-256 local CA + leaf identities.
+- **Transparent relay**: full-duplex `.RawTcp` and `.TlsTcp` proxying plus `.Postgres` backend Startup -> Trust/CleartextPassword handshake (`relay_authenticate_backend`) and non-blocking poll-loop piping.
 
 ### `pkg/chargewire` (`namespace chargewire`)
 

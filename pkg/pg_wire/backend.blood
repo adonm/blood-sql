@@ -1,0 +1,255 @@
+/// Deterministic in-memory PgBackend layer for protocol tests and embedded prototyping.
+namespace pg_wire
+
+/// Recorded SQL call made through `PgBackend.Memory`.
+@derive(Eq, Show)
+pub struct MemorySqlCall {
+    pub db_key: str,
+    pub sql: str,
+    pub params: Vec<SqlValue>,
+    pub user: str,
+    pub database: str,
+    pub is_reader: bool,
+}
+
+/// Mutable state backing `PgBackend.Memory`.
+pub struct MemoryPgBackendState {
+    pub listeners: Map<u16, PgListenerConfig> = Map.new()
+    pub results: Map<str, SqlQueryResult> = Map.new()
+    pub errors: Map<str, SqlExecError> = Map.new()
+    pub passwords: Map<str, str> = Map.new()
+    pub iam_users: Map<str, bool> = Map.new()
+    pub calls: Vec<MemorySqlCall> = []
+}
+
+pub fn MemoryPgBackendState.new() -> MemoryPgBackendState {
+    MemoryPgBackendState {}
+}
+
+/// Thread-safe handle to a `MemoryPgBackendState` for `PgBackend.Memory`.
+pub struct MemoryPgBackendHandle {
+    pub inner: std.sync.Shared<std.sync.Mutex<MemoryPgBackendState>>
+}
+
+pub fn MemoryPgBackendHandle.new() -> MemoryPgBackendHandle {
+    MemoryPgBackendHandle {
+        inner: std.sync.Shared.new_mutex<MemoryPgBackendState>(MemoryPgBackendState.new())
+    }
+}
+
+pub fn MemoryPgBackendHandle.set_listener(h: MemoryPgBackendHandle, listener: PgListenerConfig) {
+    std.sync.Shared.with_mutex<MemoryPgBackendState, ()>(h.inner, { mut st =>
+        st.listeners.insert(listener.port, listener.clone())
+    })
+}
+
+pub fn MemoryPgBackendHandle.remove_listener(h: MemoryPgBackendHandle, port: u16) {
+    std.sync.Shared.with_mutex<MemoryPgBackendState, ()>(h.inner, { mut st =>
+        let _ = st.listeners.remove(port)
+    })
+}
+
+pub fn MemoryPgBackendHandle.set_result(h: MemoryPgBackendHandle, sql: str, result: SqlQueryResult) {
+    std.sync.Shared.with_mutex<MemoryPgBackendState, ()>(h.inner, { mut st =>
+        st.results.insert(sql.trim().clone(), result.clone())
+        let _ = st.errors.remove(sql.trim())
+    })
+}
+
+pub fn MemoryPgBackendHandle.set_error(h: MemoryPgBackendHandle, sql: str, err: SqlExecError) {
+    std.sync.Shared.with_mutex<MemoryPgBackendState, ()>(h.inner, { mut st =>
+        st.errors.insert(sql.trim().clone(), err.clone())
+        let _ = st.results.remove(sql.trim())
+    })
+}
+
+pub fn MemoryPgBackendHandle.set_password(h: MemoryPgBackendHandle, user: str, password: str) {
+    std.sync.Shared.with_mutex<MemoryPgBackendState, ()>(h.inner, { mut st =>
+        st.passwords.insert(mem_ascii_lower(user), password.clone())
+    })
+}
+
+pub fn MemoryPgBackendHandle.add_iam_user(h: MemoryPgBackendHandle, user: str) {
+    std.sync.Shared.with_mutex<MemoryPgBackendState, ()>(h.inner, { mut st =>
+        st.iam_users.insert(mem_ascii_lower(user), true)
+    })
+}
+
+pub fn MemoryPgBackendHandle.release(move h: MemoryPgBackendHandle) {
+    std.sync.Shared.release_mutex<MemoryPgBackendState>(move h.inner)
+}
+
+pub fn MemoryPgBackendHandle.calls(h: MemoryPgBackendHandle) -> Vec<MemorySqlCall> {
+    std.sync.Shared.with_mutex<MemoryPgBackendState, Vec<MemorySqlCall>>(h.inner, { mut st =>
+        st.calls.clone()
+    })
+}
+
+pub fn MemoryPgBackendHandle.last_call(h: MemoryPgBackendHandle) -> Option<MemorySqlCall> {
+    std.sync.Shared.with_mutex<MemoryPgBackendState, Option<MemorySqlCall>>(h.inner, { mut st =>
+        if st.calls.is_empty() {
+            return .None
+        }
+        .Some(st.calls[st.calls.len() - 1u64].clone())
+    })
+}
+
+priv fn mem_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mem_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mem_first_word(s: str) -> str {
+    let trimmed = s.trim()
+    let n = trimmed.len()
+    let mut_i: u64 = 0u64
+    while mut_i < n && is_space_byte(trimmed.byte(mut_i)) {
+        mut_i += 1u64
+    }
+    let start = mut_i
+    while mut_i < n && !is_space_byte(trimmed.byte(mut_i)) && trimmed.byte(mut_i) != ';' && trimmed.byte(mut_i) != '(' {
+        mut_i += 1u64
+    }
+    trimmed[start..mut_i].clone()
+}
+
+priv fn mem_command_result(tag: str, affected: i64) -> SqlQueryResult {
+    SqlQueryResult {
+        columns: [],
+        rows: [],
+        rows_affected: affected,
+        last_insert_rowid: 0i64,
+        command_tag: tag.clone(),
+        returns_rows: false,
+    }
+}
+
+/// Deterministic in-memory `PgBackend` layer backed by canned per-SQL results and optional role auth.
+pub layer PgBackend.Memory(
+    move inner: std.sync.Shared<std.sync.Mutex<MemoryPgBackendState>>,
+): PgBackend {
+    fn list_listeners() -> Vec<PgListenerConfig> {
+        std.sync.Shared.with_mutex<MemoryPgBackendState, Vec<PgListenerConfig>>(inner, { mut st =>
+            let out: Vec<PgListenerConfig> = []
+            for pair in st.listeners.entries() {
+                out.push(pair.1.clone())
+            }
+            out
+        })
+    }
+
+    fn get_listener(port: u16) -> Option<PgListenerConfig> {
+        std.sync.Shared.with_mutex<MemoryPgBackendState, Option<PgListenerConfig>>(inner, { mut st =>
+            st.listeners.get_cloned(port)
+        })
+    }
+
+    fn check_pg_auth(listener: PgListenerConfig, req: PgAuthRequest) -> PgAuthDecision {
+        std.sync.Shared.with_mutex<MemoryPgBackendState, PgAuthDecision>(inner, { mut st =>
+            let user_lower = mem_ascii_lower(req.user.clone())
+            let master_lower = mem_ascii_lower(listener.master_user.clone())
+            let has_iam = st.iam_users.get_cloned(user_lower.clone()) ?? false
+            if req.is_iam_token {
+                if !listener.iam_enabled || !has_iam {
+                    return PgAuthDecision.PasswordFailed {
+                        message: "password authentication failed for user \"${req.user}\""
+                    }
+                }
+                return PgAuthDecision.Allowed { effective_user: req.user.clone() }
+            }
+            if listener.iam_enabled && has_iam {
+                return PgAuthDecision.PamFailed {
+                    message: "PAM authentication failed for user \"${req.user}\""
+                }
+            }
+            if user_lower == master_lower {
+                if req.password == listener.master_password {
+                    return PgAuthDecision.Allowed { effective_user: req.user.clone() }
+                }
+                return PgAuthDecision.PasswordFailed {
+                    message: "password authentication failed for user \"${req.user}\""
+                }
+            }
+            if st.passwords.get_view(user_lower) is .Some(expected) {
+                if req.password == expected {
+                    return PgAuthDecision.Allowed { effective_user: req.user.clone() }
+                }
+            }
+            PgAuthDecision.PasswordFailed {
+                message: "password authentication failed for user \"${req.user}\""
+            }
+        })
+    }
+
+    fn execute_sql(
+        db_key: str,
+        sql: str,
+        params: Vec<SqlValue>,
+        user: str,
+        database: str,
+        is_reader: bool,
+    ) -> Result<SqlQueryResult, SqlExecError> {
+        std.sync.Shared.with_mutex<MemoryPgBackendState, Result<SqlQueryResult, SqlExecError>>(inner, { mut st =>
+            let key = sql.trim().clone()
+            st.calls.push(MemorySqlCall {
+                db_key: db_key.clone(),
+                sql: key.clone(),
+                params: params.clone(),
+                user: user.clone(),
+                database: database.clone(),
+                is_reader,
+            })
+            if st.errors.get_cloned(key) is .Some(err) {
+                return .Err(err)
+            }
+            if st.results.get_cloned(key) is .Some(res) {
+                return .Ok(res)
+            }
+            let w0 = mem_ascii_upper(mem_first_word(key))
+            if w0 == "BEGIN" {
+                return .Ok(mem_command_result("BEGIN", 0i64))
+            }
+            if w0 == "START" {
+                return .Ok(mem_command_result("START TRANSACTION", 0i64))
+            }
+            if w0 == "COMMIT" || w0 == "END" {
+                return .Ok(mem_command_result("COMMIT", 0i64))
+            }
+            if w0 == "ROLLBACK" {
+                return .Ok(mem_command_result("ROLLBACK", 0i64))
+            }
+            if w0 == "INSERT" {
+                return .Ok(mem_command_result("INSERT 0 1", 1i64))
+            }
+            if w0 == "UPDATE" {
+                return .Ok(mem_command_result("UPDATE 1", 1i64))
+            }
+            if w0 == "DELETE" {
+                return .Ok(mem_command_result("DELETE 1", 1i64))
+            }
+            if w0 == "CREATE" {
+                return .Ok(mem_command_result("CREATE TABLE", 0i64))
+            }
+            if w0 == "DROP" {
+                return .Ok(mem_command_result("DROP TABLE", 0i64))
+            }
+            .Err(SqlExecError {
+                sqlstate: "0A000",
+                message: "MemoryPgBackend has no result configured for SQL: ${key}"
+            })
+        })
+    }
+}

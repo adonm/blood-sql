@@ -1,0 +1,195 @@
+/// Minimal PostgreSQL protocol backend handshake for proxy relay mode.
+namespace pg_server
+
+priv fn relay_read_u32_be(buf: [u8], off: u64) -> u32 {
+    ((buf[off].to_u32()) << 24u32)
+        | ((buf[off + 1u64].to_u32()) << 16u32)
+        | ((buf[off + 2u64].to_u32()) << 8u32)
+        | (buf[off + 3u64].to_u32())
+}
+
+priv fn relay_startup_frame(req: pg_wire.PgProxyConnectRequest) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(196608u32)
+    body.push_str("user")
+    body.push_byte(0u8)
+    body.push_str(req.user)
+    body.push_byte(0u8)
+    body.push_str("database")
+    body.push_byte(0u8)
+    body.push_str(req.database)
+    body.push_byte(0u8)
+    for pair in req.startup_params {
+        let k = pair.0
+        if k != "user" && k != "database" && k != "replication" {
+            body.push_str(k)
+            body.push_byte(0u8)
+            body.push_str(pair.1)
+            body.push_byte(0u8)
+        }
+    }
+    if req.wants_replication {
+        body.push_str("replication")
+        body.push_byte(0u8)
+        body.push_str("database")
+        body.push_byte(0u8)
+    }
+    body.push_byte(0u8)
+    let out = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    out.push_u32_be(4u32 + body.len().to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn relay_password_frame(password: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5u64 + password.len())
+    out.push_byte('p')
+    out.push_u32_be(4u32 + password.len().to_u32() + 1u32)
+    out.push_str(password)
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn relay_send_all(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let res: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, bytes)
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Connects to a PostgreSQL backend and performs Startup -> CleartextPassword/Trust handshake.
+/// Returns the connected fd and post-auth startup frames (ParameterStatus/BackendKeyData/ReadyForQuery).
+priv fn relay_authenticate_backend(
+    req: pg_wire.PgProxyConnectRequest,
+) -> Result<(std.os.Fd, Vec<u8>), Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let port = req.listener.backend_port
+    if port == 0u16 {
+        return .Err(pg_wire.build_pg_error_frame("FATAL", "08006", "backend port is not configured"))
+    }
+    let host_ip = if req.listener.backend_host_ip == 0u32 { 0x7F00_0001u32 } else { req.listener.backend_host_ip }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: host_ip }, port }
+    let connect_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(
+        addr,
+        .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }),
+    )
+    let bfd = match move connect_res {
+        .Ok(fd) => move fd,
+        .Err(e) => {
+            return .Err(pg_wire.build_pg_error_frame("FATAL", "08006", "could not connect to backend database: $e"))
+        },
+    }
+
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let wait_poller = match move poller_res {
+        .Ok(p) => move p,
+        .Err(e) => {
+            match try std.sys.Net.close(move bfd) { .Ok(_) => (), .Err(_) => () }
+            return .Err(pg_wire.build_pg_error_frame("FATAL", "08006", "backend poller error: $e"))
+        },
+    }
+
+    let startup = relay_startup_frame(req)
+    if !relay_send_all(bfd, startup) {
+        match try std.sys.Poll.close(mut wait_poller) { .Ok(_) => (), .Err(_) => () }
+        match try std.sys.Net.close(move bfd) { .Ok(_) => (), .Err(_) => () }
+        return .Err(pg_wire.build_pg_error_frame("FATAL", "08006", "failed to send backend startup message"))
+    }
+    if (try std.sys.Poll.register_fd(
+        mut wait_poller,
+        bfd.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    )) is .Err(_) {
+        match try std.sys.Poll.close(mut wait_poller) { .Ok(_) => (), .Err(_) => () }
+        match try std.sys.Net.close(move bfd) { .Ok(_) => (), .Err(_) => () }
+        return .Err(pg_wire.build_pg_error_frame("FATAL", "08006", "failed to register backend socket"))
+    }
+
+    let startup_frames: Vec<u8> = []
+    let rx: Vec<u8> = []
+    let rx_off: u64 = 0u64
+    let done = false
+    let failed_frame: Option<Vec<u8>> = .None
+    let events: Vec<std.sys.PollEvent> = []
+    let deadline = std.sys.Clock.wall().ns + 5_000_000_000i64
+    let auth_ok = false
+
+    while !done && failed_frame is .None {
+        let rem = deadline - std.sys.Clock.wall().ns
+        if rem <= 0i64 {
+            break
+        }
+        events.clear()
+        match try std.sys.Poll.wait(mut wait_poller, mut events, .Some(rem.to_u64())) {
+            .Ok(_) => (),
+            .Err(_) => break,
+        }
+        if events.is_empty() {
+            break
+        }
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let recv_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(bfd, mut chunk, 4096u64)
+        match recv_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                for i in 0u64..chunk.len() {
+                    rx.push(chunk.view_of()[i])
+                }
+            },
+            .Err(_) => break,
+        }
+        while rx.len() >= rx_off + 5u64 {
+            let tag = rx[rx_off]
+            let frame_len = relay_read_u32_be(rx, rx_off + 1u64).to_u64()
+            if frame_len < 4u64 {
+                break
+            }
+            let total = 1u64 + frame_len
+            if rx.len() < rx_off + total {
+                break
+            }
+            let frame: Vec<u8> = []
+            for i in rx_off..(rx_off + total) {
+                frame.push(rx[i])
+            }
+            rx_off += total
+            if tag == 'R' {
+                let auth_code = if frame_len >= 8u64 { relay_read_u32_be(frame, 5u64) } else { 0u32 }
+                if auth_code == 3u32 {
+                    let pwd = relay_password_frame(req.password)
+                    if !relay_send_all(bfd, pwd) {
+                        failed_frame = .Some(pg_wire.build_pg_error_frame("FATAL", "08006", "failed to send backend password"))
+                    }
+                } else if auth_code == 0u32 {
+                    auth_ok = true
+                } else {
+                    failed_frame = .Some(pg_wire.build_pg_error_frame("FATAL", "08006", "unsupported backend authentication method"))
+                }
+            } else if tag == 'E' {
+                failed_frame = .Some(frame)
+            } else {
+                for i in 0u64..frame.len() {
+                    startup_frames.push(frame[i])
+                }
+                if tag == 'Z' && auth_ok {
+                    done = true
+                }
+            }
+        }
+    }
+
+    match try std.sys.Poll.close(mut wait_poller) { .Ok(_) => (), .Err(_) => () }
+    if failed_frame is .Some(f) {
+        match try std.sys.Net.close(move bfd) { .Ok(_) => (), .Err(_) => () }
+        let err = failed_frame ?? []
+        return .Err(err)
+    }
+    if !done || !auth_ok {
+        match try std.sys.Net.close(move bfd) { .Ok(_) => (), .Err(_) => () }
+        return .Err(pg_wire.build_pg_error_frame("FATAL", "08006", "backend authentication failed"))
+    }
+    .Ok((move bfd, startup_frames))
+}

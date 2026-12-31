@@ -1,0 +1,172 @@
+/// Generic TLS identity configuration and deterministic local P-256 CA/leaf generation for pg_server.
+namespace pg_server
+
+/// One PEM-encoded TLS server identity (chain + private key) and its SNI names.
+@derive(Eq, Show)
+pub struct TlsIdentity {
+    pub names: Vec<str>,
+    pub chain_pem: str,
+    pub key_pem: str,
+}
+
+/// Generic TLS bundle for the PostgreSQL server: optional CA PEM and one or more server identities.
+@derive(Eq, Show)
+pub struct CaBundle {
+    pub ca_pem: str = "",
+    pub identities: Vec<TlsIdentity>,
+}
+
+/// Certificate/TLS configuration error.
+@derive(Eq, Show)
+pub enum CaError {
+    CertWrite(str),
+    ServerConfig(str),
+}
+
+@derive(Copy)
+priv struct LocalRng {
+    state: u64,
+}
+
+priv fn local_rng_new(seed: u64) -> LocalRng {
+    let s = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
+    LocalRng { state: s }
+}
+
+@overflow(wrap)
+priv fn local_rng_next_u64(mut rng: LocalRng) -> u64 {
+    rng.state = rng.state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = rng.state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn local_rng_next_bytes(mut rng: LocalRng, len: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(len, 0u8)
+    let i: u64 = 0u64
+    while i < len {
+        let v = local_rng_next_u64(mut rng)
+        let j: u64 = 0u64
+        while j < 8u64 && i < len {
+            out[i] = ((v >> (j * 8u64)) & 0xFFu64).to_u8()
+            i += 1u64
+            j += 1u64
+        }
+    }
+    out
+}
+
+priv fn make_valid_p256_scalar(mut rng: LocalRng) -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    let bytes = local_rng_next_bytes(mut rng, 32u64)
+    for i in 0..32u64 {
+        key[i] = bytes[i]
+    }
+    key[0u64] = 0u8
+    key[31u64] = key[31u64] | 1u8
+    key
+}
+
+priv fn make_serial(mut rng: LocalRng) -> [u8; 16] {
+    let serial: [u8; 16] = [0u8; 16]
+    let bytes = local_rng_next_bytes(mut rng, 16u64)
+    for i in 0..16u64 {
+        serial[i] = bytes[i]
+    }
+    serial[0u64] = (serial[0u64] & 0x7Fu8) | 0x01u8
+    serial
+}
+
+priv fn sign_leaf_pem(
+    host: str,
+    validity: tls.CertValidity,
+    ca_der: [u8],
+    ca_pem: str,
+    ca_key: [u8; 32],
+    mut rng: LocalRng,
+) -> (str, str) fails { CaError } {
+    let leaf_key = make_valid_p256_scalar(mut rng)
+    let leaf_serial = make_serial(mut rng)
+    let leaf_der = tls.cert_leaf_p256(host, validity, ca_der, ca_key, leaf_key, leaf_serial) catch {
+        e => fail CaError.CertWrite("leaf $host: $e"),
+    }
+    let leaf_pem_bytes = tls.cert_pem(leaf_der)
+    let key_pem_bytes = tls.p256_pkcs8_pem(leaf_key) catch {
+        e => fail CaError.CertWrite("key $host: $e"),
+    }
+    let leaf_pem = std.text.from_utf8_slice(leaf_pem_bytes) catch {
+        e => fail CaError.CertWrite("leaf utf8 $host: $e"),
+    }
+    let leaf_key_pem = std.text.from_utf8_slice(key_pem_bytes) catch {
+        e => fail CaError.CertWrite("key utf8 $host: $e"),
+    }
+    ("${leaf_pem}${ca_pem}", leaf_key_pem)
+}
+
+/// Generates a fresh pure-Blood P-256 local Root CA and leaf identities for
+/// `localhost`, `host.docker.internal`, and `host.containers.internal`.
+pub fn generate_local_ca(seed: u64, now_epoch_ms: i64) -> CaBundle fails { CaError } {
+    let rng = local_rng_new(seed)
+    let ca_key = make_valid_p256_scalar(mut rng)
+    let ca_serial = make_serial(mut rng)
+
+    let now_secs = now_epoch_ms / 1000i64
+    let ten_years_secs: i64 = 10i64 * 365i64 * 86_400i64
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: (now_secs - 86_400i64) * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: (now_secs + ten_years_secs) * 1_000_000_000i64 },
+    }
+    let ca_auth = tls.CertAuthority {
+        common_name: "pg_server Local Root CA",
+        key: ca_key,
+        serial: ca_serial,
+        validity,
+    }
+    let ca_der = tls.cert_ca_p256(move ca_auth) catch { e => fail CaError.CertWrite("ca: $e") }
+    let ca_pem_bytes = tls.cert_pem(ca_der)
+    let ca_pem = std.text.from_utf8_slice(ca_pem_bytes) catch { e => fail CaError.CertWrite("ca utf8: $e") }
+
+    let (localhost_chain, localhost_key) = sign_leaf_pem("localhost", validity, ca_der, ca_pem, ca_key, mut rng)?
+    let (docker_chain, docker_key) = sign_leaf_pem("host.docker.internal", validity, ca_der, ca_pem, ca_key, mut rng)?
+    let (podman_chain, podman_key) = sign_leaf_pem("host.containers.internal", validity, ca_der, ca_pem, ca_key, mut rng)?
+    let identities: Vec<TlsIdentity> = [
+        TlsIdentity { names: ["localhost"], chain_pem: localhost_chain, key_pem: localhost_key },
+        TlsIdentity { names: ["host.docker.internal"], chain_pem: docker_chain, key_pem: docker_key },
+        TlsIdentity { names: ["host.containers.internal"], chain_pem: podman_chain, key_pem: podman_key },
+    ]
+    CaBundle { ca_pem, identities }
+}
+
+priv fn build_tls_identities(bundle: CaBundle) -> Vec<tls.ServerIdentity> fails { CaError } {
+    let ids: Vec<tls.ServerIdentity> = []
+    for ident in bundle.identities {
+        let id = tls.ServerIdentity.from_pem(
+            std.bytes.of_str(ident.chain_pem),
+            std.bytes.of_str(ident.key_pem),
+            ident.names.clone(),
+        ) catch {
+            e => {
+                ids.drain_with { move old => tls.ServerIdentity.wipe(move old) }
+                fail CaError.ServerConfig("identity invalid: $e")
+            },
+        }
+        ids.push(move id)
+    }
+    if ids.is_empty() {
+        ids.drain_with { move old => tls.ServerIdentity.wipe(move old) }
+        fail CaError.ServerConfig("no TLS identities configured")
+    }
+    ids
+}
+
+/// Builds a `tls.TlsServer` with no ALPN restriction for PostgreSQL TLS upgrades.
+pub fn build_tls_server(bundle: CaBundle) -> tls.TlsServer fails { CaError } {
+    let ids = build_tls_identities(bundle)?
+    let cfg = tls.ServerConfig {
+        identities: move ids,
+        fallback: .Some(0u64),
+        alpn: [],
+    }
+    tls.TlsServer.from_config(move cfg) catch { e => fail CaError.ServerConfig("server: $e") }
+}

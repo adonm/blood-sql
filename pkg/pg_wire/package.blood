@@ -1,0 +1,10 @@
+/// Pure-Blood PostgreSQL v3 wire protocol codec, connection state machine, and AWS RDS IAM auth.
+/// Zero runtime dependencies beyond sibling `sql_dialect` types, zero FFI, `caps: []`.
+Package {
+    name: "pg_wire"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "sql_dialect", caps: [] }
+    ]
+}

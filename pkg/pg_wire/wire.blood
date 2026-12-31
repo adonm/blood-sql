@@ -1,0 +1,1120 @@
+/// Pure-Blood PostgreSQL v3 wire protocol connection state machine and frame codec.
+namespace pg_wire
+
+const PG_SSL_REQUEST_CODE: u32 = 80877103u32
+const PG_CANCEL_REQUEST_CODE: u32 = 80877102u32
+const PG_PROTO_V3_CODE: u32 = 196608u32
+
+/// Constructs a connection state machine for `listener`.
+pub fn PgConnState.new(listener: PgListenerConfig, backend_pid: u32 = 1001u32, backend_secret: u32 = 0x5A5A1234u32) -> PgConnState {
+    let default_user = listener.master_user.clone()
+    PgConnState {
+        listener: listener.clone(),
+        phase: .Startup,
+        is_tls: false,
+        user: default_user,
+        database: "postgres",
+        startup_params: [],
+        wants_replication: false,
+        in_tx: false,
+        tx_failed: false,
+        backend_pid,
+        backend_secret,
+        recv_buf: [],
+        prepared: Map.new(),
+        portals: Map.new(),
+    }
+}
+
+/// Feeds incoming client bytes into the PostgreSQL v3 connection state machine and returns bytes to send back.
+pub fn PgConnState.process_bytes(
+    mut conn: PgConnState,
+    incoming: [u8],
+    iam_creds: Map<str, str>,
+    now_ms: i64,
+) -> PgStepResult needs { PgBackend } {
+    for i in 0u64..incoming.len() {
+        conn.recv_buf.push(incoming[i])
+    }
+    let out: Vec<u8> = []
+    let upgrade_tls = false
+    let close_conn = false
+    let relay_connect: Option<PgProxyConnectRequest> = .None
+
+    while conn.phase != .Closed && conn.phase != .Relay {
+        if conn.phase == .Startup {
+            if conn.recv_buf.len() < 8u64 {
+                break
+            }
+            let msg_len = read_u32_be(conn.recv_buf, 0u64).to_u64()
+            if msg_len < 8u64 || msg_len > 1_048_576u64 {
+                write_pg_error(mut out, "FATAL", "08P01", "invalid startup packet length")
+                conn.phase = .Closed
+                close_conn = true
+                break
+            }
+            if conn.recv_buf.len() < msg_len {
+                break
+            }
+            let code = read_u32_be(conn.recv_buf, 4u64)
+            if code == PG_SSL_REQUEST_CODE && msg_len == 8u64 {
+                conn.recv_buf.consume(8u64)
+                out.push_byte('S')
+                conn.is_tls = true
+                upgrade_tls = true
+                // Pause processing so transport layer can complete TLS handshake before reading StartupMessage.
+                break
+            }
+            if code == PG_CANCEL_REQUEST_CODE && msg_len == 16u64 {
+                conn.recv_buf.consume(16u64)
+                conn.phase = .Closed
+                close_conn = true
+                break
+            }
+            if code != PG_PROTO_V3_CODE {
+                conn.recv_buf.consume(msg_len)
+                write_pg_error(mut out, "FATAL", "0A000", "unsupported frontend protocol version")
+                conn.phase = .Closed
+                close_conn = true
+                break
+            }
+
+            // Parse StartupMessage NUL-terminated key/value pairs.
+            let body = copy_slice(conn.recv_buf, 8u64, msg_len)
+            conn.recv_buf.consume(msg_len)
+            let params = parse_cstr_pairs(body)
+            let user = params.get_cloned("user") ?? conn.listener.master_user.clone()
+            let database = params.get_cloned("database") ?? user.clone()
+            let repl = ascii_lower(params.get_cloned("replication") ?? "")
+            let param_list: Vec<(str, str)> = []
+            for p in params.entries() {
+                param_list.push((p.0.clone(), p.1.clone()))
+            }
+            conn.user = user
+            conn.database = database
+            conn.startup_params = param_list
+            conn.wants_replication = repl == "database" || repl == "true" || repl == "1" || repl == "on"
+
+            // Refresh latest listener config from runtime if present.
+            if PgBackend.get_listener(conn.listener.port) is .Some(latest) {
+                conn.listener = latest
+            }
+
+            if conn.listener.force_ssl && !conn.is_tls {
+                write_pg_error(
+                    mut out,
+                    "FATAL",
+                    "28000",
+                    "no pg_hba.conf entry for host \"127.0.0.1\", user \"${conn.user}\", database \"${conn.database}\", no encryption",
+                )
+                conn.phase = .Closed
+                close_conn = true
+                break
+            }
+
+            // Request cleartext password ('R', len=8, auth_type=3)
+            out.push_byte('R')
+            out.push_u32_be(8u32)
+            out.push_u32_be(3u32)
+            conn.phase = .AwaitingPassword
+            continue
+        }
+
+        // Standard framed PostgreSQL v3 message: 1-byte tag + 4-byte BE length (includes length itself).
+        if conn.recv_buf.len() < 5u64 {
+            break
+        }
+        let tag = conn.recv_buf[0u64]
+        let frame_len = read_u32_be(conn.recv_buf, 1u64).to_u64()
+        if frame_len < 4u64 || frame_len > 67_108_864u64 {
+            write_pg_error(mut out, "FATAL", "08P01", "invalid message length")
+            conn.phase = .Closed
+            close_conn = true
+            break
+        }
+        let total = 1u64 + frame_len
+        if conn.recv_buf.len() < total {
+            break
+        }
+        let payload = copy_slice(conn.recv_buf, 5u64, total)
+        conn.recv_buf.consume(total)
+
+        if tag == 'X' {
+            conn.phase = .Closed
+            close_conn = true
+            break
+        }
+
+        if conn.phase == .AwaitingPassword {
+            if tag != 'p' {
+                write_pg_error(mut out, "FATAL", "08P01", "expected PasswordMessage")
+                conn.phase = .Closed
+                close_conn = true
+                break
+            }
+            let password = read_cstr(payload, 0u64).0
+            if PgBackend.get_listener(conn.listener.port) is .Some(latest) {
+                conn.listener = latest
+            }
+            let is_iam = password.contains("Action=connect") && (password.contains("X-Amz-Algorithm=") || password.contains("X-Amz-Signature=") || password.contains("X-Amz-Credential="))
+            if is_iam {
+                let allowed_hosts: Vec<str> = [conn.listener.endpoint_host.clone(), "127.0.0.1", "localhost"]
+                for h in conn.listener.extra_hosts {
+                    allowed_hosts.push(h.clone())
+                }
+                let sig_res = validate_rds_iam_token(
+                    password,
+                    conn.user,
+                    conn.listener.port,
+                    allowed_hosts,
+                    conn.listener.aws_region,
+                    iam_creds,
+                    now_ms,
+                )
+                if sig_res is .Err(_) {
+                    write_pg_error(mut out, "FATAL", "28P01", "password authentication failed for user \"${conn.user}\"")
+                    conn.phase = .Closed
+                    close_conn = true
+                    break
+                }
+            }
+            if conn.listener.backend_port > 0u16 {
+                conn.phase = .Relay
+                relay_connect = .Some(PgProxyConnectRequest {
+                    listener: conn.listener.clone(),
+                    user: conn.user.clone(),
+                    password,
+                    database: conn.database.clone(),
+                    startup_params: conn.startup_params.clone(),
+                    is_iam_token: is_iam,
+                    wants_replication: conn.wants_replication,
+                    nonce_seed: now_ms.to_u64() ^ conn.backend_secret.to_u64(),
+                })
+                break
+            }
+            let decision = PgBackend.check_pg_auth(
+                conn.listener,
+                PgAuthRequest {
+                    db_key: conn.listener.db_key.clone(),
+                    user: conn.user.clone(),
+                    password,
+                    is_iam_token: is_iam,
+                    wants_replication: conn.wants_replication,
+                },
+            )
+            match decision {
+                .Allowed { .. } => {
+                    // AuthenticationOk ('R', 8, 0)
+                    out.push_byte('R')
+                    out.push_u32_be(8u32)
+                    out.push_u32_be(0u32)
+                    write_pg_param_status(mut out, "server_version", "16.3")
+                    write_pg_param_status(mut out, "server_encoding", "UTF8")
+                    write_pg_param_status(mut out, "client_encoding", "UTF8")
+                    write_pg_param_status(mut out, "DateStyle", "ISO, MDY")
+                    write_pg_param_status(mut out, "TimeZone", "UTC")
+                    write_pg_param_status(mut out, "standard_conforming_strings", "on")
+                    write_pg_param_status(mut out, "integer_datetimes", "on")
+                    write_pg_param_status(mut out, "is_superuser", "on")
+                    // BackendKeyData ('K', 12, pid, secret)
+                    out.push_byte('K')
+                    out.push_u32_be(12u32)
+                    out.push_u32_be(conn.backend_pid)
+                    out.push_u32_be(conn.backend_secret)
+                    write_pg_ready_for_query(mut out, 'I')
+                    conn.phase = .Ready
+                },
+                .PamFailed { message } => {
+                    write_pg_error(mut out, "FATAL", "28000", message)
+                    conn.phase = .Closed
+                    close_conn = true
+                    break
+                },
+                .PasswordFailed { message } => {
+                    write_pg_error(mut out, "FATAL", "28P01", message)
+                    conn.phase = .Closed
+                    close_conn = true
+                    break
+                },
+            }
+            continue
+        }
+
+        // Ready phase message dispatch (Simple + Extended Query)
+        if tag == 'Q' {
+            handle_pg_simple_query(mut conn, payload, mut out)
+        } else if tag == 'P' {
+            handle_pg_parse(mut conn, payload, mut out)
+        } else if tag == 'B' {
+            handle_pg_bind(mut conn, payload, mut out)
+        } else if tag == 'D' {
+            handle_pg_describe(mut conn, payload, mut out)
+        } else if tag == 'E' {
+            handle_pg_execute(mut conn, payload, mut out)
+        } else if tag == 'C' {
+            handle_pg_close(mut conn, payload, mut out)
+        } else if tag == 'H' {
+            // Flush: nothing extra to append.
+            ()
+        } else if tag == 'S' {
+            write_pg_ready_for_query(mut out, tx_status_byte(conn))
+        } else {
+            write_pg_error(mut out, "ERROR", "08P01", "unsupported frontend message type")
+        }
+    }
+
+    PgStepResult { out_bytes: out, upgrade_tls, close_conn, relay_connect }
+}
+
+priv fn tx_status_byte(conn: PgConnState) -> u8 {
+    if conn.tx_failed {
+        'E'
+    } else if conn.in_tx {
+        'T'
+    } else {
+        'I'
+    }
+}
+
+priv fn handle_pg_simple_query(
+    mut conn: PgConnState,
+    payload: Vec<u8>,
+    mut out: Vec<u8>,
+) needs { PgBackend } {
+    let query_str = read_cstr(payload, 0u64).0
+    let stmts = split_sql_statements(query_str)
+    if stmts.is_empty() {
+        out.push_byte('I')
+        out.push_u32_be(4u32)
+        write_pg_ready_for_query(mut out, tx_status_byte(conn))
+        return
+    }
+    for stmt in stmts {
+        let exec_res = run_stmt_for_conn(mut conn, stmt, [])
+        match exec_res {
+            .Ok(res) => {
+                if res.returns_rows {
+                    write_pg_row_description(mut out, res.columns)
+                    for row in res.rows {
+                        write_pg_data_row(mut out, row)
+                    }
+                }
+                if !res.command_tag.is_empty() {
+                    write_pg_command_complete(mut out, res.command_tag)
+                }
+            },
+            .Err(err) => {
+                write_pg_error(mut out, "ERROR", err.sqlstate, err.message)
+                break
+            },
+        }
+    }
+    write_pg_ready_for_query(mut out, tx_status_byte(conn))
+}
+
+priv fn handle_pg_parse(mut conn: PgConnState, payload: Vec<u8>, mut out: Vec<u8>) {
+    let (stmt_name, pos1) = read_cstr(payload, 0u64)
+    let (sql, pos2) = read_cstr(payload, pos1)
+    let oids: Vec<u32> = []
+    if pos2 + 2u64 <= payload.len() {
+        let count = read_u16_be(payload, pos2).to_u64()
+        let cur = pos2 + 2u64
+        for _ in 0u64..count {
+            if cur + 4u64 <= payload.len() {
+                oids.push(read_u32_be(payload, cur))
+                cur += 4u64
+            }
+        }
+    }
+    conn.prepared.insert(stmt_name.clone(), PgPreparedStmt { name: stmt_name, sql, param_oids: oids })
+    out.push_byte('1')
+    out.push_u32_be(4u32)
+}
+
+priv fn handle_pg_bind(mut conn: PgConnState, payload: Vec<u8>, mut out: Vec<u8>) {
+    let (portal_name, pos1) = read_cstr(payload, 0u64)
+    let (stmt_name, pos2) = read_cstr(payload, pos1)
+    let .Some(stmt_view) = conn.prepared.get_view(stmt_name) else {
+        write_pg_error(mut out, "ERROR", "26000", "prepared statement \"$stmt_name\" does not exist")
+        return
+    }
+    let sql = stmt_view.sql.clone()
+    let param_oids = stmt_view.param_oids.clone()
+
+    let cur = pos2
+    let fmt_codes: Vec<u16> = []
+    if cur + 2u64 <= payload.len() {
+        let nfmt = read_u16_be(payload, cur).to_u64()
+        cur += 2u64
+        for _ in 0u64..nfmt {
+            if cur + 2u64 <= payload.len() {
+                fmt_codes.push(read_u16_be(payload, cur))
+                cur += 2u64
+            }
+        }
+    }
+
+    let params: Vec<SqlValue> = []
+    if cur + 2u64 <= payload.len() {
+        let nparams = read_u16_be(payload, cur).to_u64()
+        cur += 2u64
+        for idx in 0u64..nparams {
+            if cur + 4u64 > payload.len() {
+                break
+            }
+            let len_u = read_u32_be(payload, cur)
+            cur += 4u64
+            if len_u == 0xFFFFFFFFu32 {
+                params.push(.Null)
+                continue
+            }
+            let plen = len_u.to_u64()
+            if cur + plen > payload.len() {
+                break
+            }
+            let raw = copy_slice(payload, cur, cur + plen)
+            cur += plen
+            let is_bin = if fmt_codes.len() == 1u64 {
+                fmt_codes[0] == 1u16
+            } else if idx < fmt_codes.len() {
+                fmt_codes[idx] == 1u16
+            } else {
+                false
+            }
+            let oid = if idx < param_oids.len() { param_oids[idx] } else { 0u32 }
+            params.push(decode_pg_param(raw, is_bin, oid))
+        }
+    }
+
+    conn.portals.insert(portal_name.clone(), PgPortal {
+        name: portal_name,
+        stmt_name,
+        sql,
+        params,
+        cached_result: .None,
+    })
+    out.push_byte('2')
+    out.push_u32_be(4u32)
+}
+
+priv fn decode_pg_param(raw: Vec<u8>, is_bin: bool, oid: u32) -> SqlValue {
+    if is_bin {
+        if oid == 16u32 && raw.len() == 1u64 {
+            return .Bool(raw[0] != 0u8)
+        }
+        if oid == 21u32 && raw.len() == 2u64 {
+            let v = read_u16_be(raw, 0u64).to_i64()
+            return .Int(v)
+        }
+        if oid == 23u32 && raw.len() == 4u64 {
+            let v = read_i32_be(raw, 0u64).to_i64()
+            return .Int(v)
+        }
+        if oid == 20u32 && raw.len() == 8u64 {
+            return .Int(read_i64_be(raw, 0u64))
+        }
+        if oid == 17u32 {
+            return .Blob(raw.clone())
+        }
+    }
+    let s = std.text.from_utf8_lossy(raw)
+    if oid == 16u32 {
+        let low = ascii_lower(s)
+        return .Bool(low == "t" || low == "true" || low == "1")
+    }
+    if oid == 20u32 || oid == 21u32 || oid == 23u32 {
+        let n_res = std.num.parse_i64(s) catch {
+            std.Malformed { .. } => return .Text(s),
+            std.Overflow { .. } => return .Text(s),
+        }
+        return .Int(n_res)
+    }
+    if oid == 700u32 || oid == 701u32 {
+        let f_res = std.num.parse_f64(s) catch {
+            std.Malformed { .. } => return .Text(s),
+        }
+        return .Float(f_res)
+    }
+    if oid == 17u32 {
+        if s.starts_with("\\x") || s.starts_with("\\X") {
+            let hex_part = s[2u64..s.len()].clone()
+            let decoded = std.enc.hex_decode_vec(hex_part) catch {
+                std.Malformed { .. } => return .Blob(std.bytes.of_str(s)),
+            }
+            return .Blob(decoded)
+        }
+        return .Blob(std.bytes.of_str(s))
+    }
+    .Text(s)
+}
+
+priv fn handle_pg_describe(
+    mut conn: PgConnState,
+    payload: Vec<u8>,
+    mut out: Vec<u8>,
+) needs { PgBackend } {
+    if payload.is_empty() {
+        write_pg_error(mut out, "ERROR", "08P01", "empty Describe message")
+        return
+    }
+    let kind = payload[0u64]
+    let name = read_cstr(payload, 1u64).0
+    if kind == 'S' {
+        let .Some(stmt_view) = conn.prepared.get_view(name) else {
+            write_pg_error(mut out, "ERROR", "26000", "prepared statement \"$name\" does not exist")
+            return
+        }
+        let sql = stmt_view.sql.clone()
+        let oids = stmt_view.param_oids.clone()
+        let max_param = count_pg_placeholders(sql)
+        if oids.len() < max_param {
+            oids.reserve(max_param - oids.len())
+            while oids.len() < max_param {
+                oids.push(25u32)
+            }
+        }
+        // ParameterDescription ('t')
+        out.push_byte('t')
+        let body_len = 6u32 + (oids.len().to_u32() * 4u32)
+        out.push_u32_be(body_len)
+        out.push_u16_be(oids.len().to_u16())
+        for oid in oids {
+            out.push_u32_be(oid)
+        }
+        if is_read_only_row_query(sql) && max_param == 0u64 {
+            let probe = run_stmt_for_conn(mut conn, sql, [])
+            match probe {
+                .Ok(res) => {
+                    if res.returns_rows {
+                        write_pg_row_description(mut out, res.columns)
+                    } else {
+                        out.push_byte('n')
+                        out.push_u32_be(4u32)
+                    }
+                },
+                .Err(_) => {
+                    out.push_byte('n')
+                    out.push_u32_be(4u32)
+                },
+            }
+        } else {
+            out.push_byte('n')
+            out.push_u32_be(4u32)
+        }
+        return
+    }
+    if kind == 'P' {
+        let .Some(portal) = conn.portals.get_cloned(name) else {
+            write_pg_error(mut out, "ERROR", "34000", "portal \"$name\" does not exist")
+            return
+        }
+        if is_read_only_row_query(portal.sql) {
+            let exec_res = run_stmt_for_conn(mut conn, portal.sql, portal.params)
+            match exec_res {
+                .Ok(res) => {
+                    if res.returns_rows {
+                        write_pg_row_description(mut out, res.columns)
+                    } else {
+                        out.push_byte('n')
+                        out.push_u32_be(4u32)
+                    }
+                    portal.cached_result = .Some(res)
+                    conn.portals.insert(name, portal)
+                },
+                .Err(err) => {
+                    write_pg_error(mut out, "ERROR", err.sqlstate, err.message)
+                },
+            }
+        } else {
+            out.push_byte('n')
+            out.push_u32_be(4u32)
+        }
+        return
+    }
+    write_pg_error(mut out, "ERROR", "08P01", "invalid Describe target type")
+}
+
+priv fn handle_pg_execute(
+    mut conn: PgConnState,
+    payload: Vec<u8>,
+    mut out: Vec<u8>,
+) needs { PgBackend } {
+    let portal_name = read_cstr(payload, 0u64).0
+    let .Some(portal) = conn.portals.get_cloned(portal_name) else {
+        write_pg_error(mut out, "ERROR", "34000", "portal \"$portal_name\" does not exist")
+        return
+    }
+    let res_opt = portal.cached_result
+    let exec_res: Result<SqlQueryResult, SqlExecError> = if res_opt is .Some(cached) {
+        portal.cached_result = .None
+        conn.portals.insert(portal_name, portal)
+        .Ok(cached)
+    } else {
+        run_stmt_for_conn(mut conn, portal.sql, portal.params)
+    }
+    match exec_res {
+        .Ok(res) => {
+            if res.returns_rows {
+                for row in res.rows {
+                    write_pg_data_row(mut out, row)
+                }
+            }
+            if !res.command_tag.is_empty() {
+                write_pg_command_complete(mut out, res.command_tag)
+            }
+        },
+        .Err(err) => {
+            write_pg_error(mut out, "ERROR", err.sqlstate, err.message)
+        },
+    }
+}
+
+priv fn handle_pg_close(mut conn: PgConnState, payload: Vec<u8>, mut out: Vec<u8>) {
+    if !payload.is_empty() {
+        let kind = payload[0u64]
+        let name = read_cstr(payload, 1u64).0
+        if kind == 'S' {
+            let _ = conn.prepared.remove(name)
+        } else if kind == 'P' {
+            let _ = conn.portals.remove(name)
+        }
+    }
+    out.push_byte('3')
+    out.push_u32_be(4u32)
+}
+
+priv fn run_stmt_for_conn(
+    mut conn: PgConnState,
+    sql: str,
+    params: Vec<SqlValue>,
+) -> Result<SqlQueryResult, SqlExecError> needs { PgBackend } {
+    let trimmed = sql.trim()
+    let w0 = ascii_upper(first_sql_word(trimmed))
+    if w0 == "IDENTIFY_SYSTEM" {
+        return .Ok(SqlQueryResult {
+            columns: [
+                sql_dialect.SqlColMeta.simple("systemid", .Text),
+                sql_dialect.SqlColMeta.simple("timeline", .Int4),
+                sql_dialect.SqlColMeta.simple("xlogpos", .Text),
+                sql_dialect.SqlColMeta.simple("dbname", .Text),
+            ],
+            rows: [[
+                .Text("7000000000000000001"),
+                .Int(1i64),
+                .Text("0/1000000"),
+                .Text(if conn.database.is_empty() { "postgres" } else { conn.database.clone() }),
+            ]],
+            rows_affected: 1i64,
+            last_insert_rowid: 0i64,
+            command_tag: "IDENTIFY_SYSTEM",
+            returns_rows: true,
+        })
+    }
+    if conn.tx_failed && w0 != "ROLLBACK" && w0 != "COMMIT" && w0 != "END" {
+        return .Err(SqlExecError {
+            sqlstate: "25P02",
+            message: "current transaction is aborted, commands ignored until end of transaction block",
+        })
+    }
+    let res = PgBackend.execute_sql(
+        conn.listener.db_key,
+        trimmed,
+        params,
+        conn.user,
+        conn.database,
+        conn.listener.is_reader,
+    )
+    match res {
+        .Ok(r) => {
+            if w0 == "BEGIN" || w0 == "START" {
+                conn.in_tx = true
+                conn.tx_failed = false
+            } else if w0 == "COMMIT" || w0 == "END" || w0 == "ROLLBACK" {
+                conn.in_tx = false
+                conn.tx_failed = false
+            }
+            .Ok(r)
+        },
+        .Err(e) => {
+            if conn.in_tx {
+                conn.tx_failed = true
+            }
+            .Err(e)
+        },
+    }
+}
+
+priv fn is_read_only_row_query(sql: str) -> bool {
+    let w0 = ascii_upper(first_sql_word(sql.trim()))
+    w0 == "SELECT" || w0 == "SHOW" || w0 == "VALUES" || w0 == "WITH"
+}
+
+
+
+priv fn count_pg_placeholders(sql: str) -> u64 {
+    let max_idx: u64 = 0u64
+    let n = sql.len()
+    let i: u64 = 0u64
+    let in_sq = false
+    while i < n {
+        let b = sql.byte(i)
+        if in_sq {
+            if b == '\'' {
+                in_sq = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == '\'' {
+            in_sq = true
+            i += 1u64
+            continue
+        }
+        if b == '$' && i + 1u64 < n && sql.byte(i + 1u64) >= '1' && sql.byte(i + 1u64) <= '9' {
+            let start = i + 1u64
+            let j = start
+            while j < n && sql.byte(j) >= '0' && sql.byte(j) <= '9' {
+                j += 1u64
+            }
+            let num = std.num.parse_u64(sql[start..j]) catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if num > max_idx {
+                max_idx = num
+            }
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+    max_idx
+}
+
+// ── PostgreSQL v3 wire frame writers & readers ─────────────────────────────
+
+priv fn write_pg_param_status(mut out: Vec<u8>, name: str, value: str) {
+    let len = 4u32 + name.len().to_u32() + 1u32 + value.len().to_u32() + 1u32
+    out.push_byte('S')
+    out.push_u32_be(len)
+    out.push_str(name)
+    out.push_byte(0u8)
+    out.push_str(value)
+    out.push_byte(0u8)
+}
+
+priv fn write_pg_ready_for_query(mut out: Vec<u8>, status: u8) {
+    out.push_byte('Z')
+    out.push_u32_be(5u32)
+    out.push_byte(status)
+}
+
+priv fn write_pg_command_complete(mut out: Vec<u8>, tag: str) {
+    out.push_byte('C')
+    out.push_u32_be(4u32 + tag.len().to_u32() + 1u32)
+    out.push_str(tag)
+    out.push_byte(0u8)
+}
+
+@cold
+priv fn write_pg_error(mut out: Vec<u8>, severity: str, sqlstate: str, message: str) {
+    let body: Vec<u8> = []
+    body.push_byte('S')
+    body.push_str(severity)
+    body.push_byte(0u8)
+    body.push_byte('V')
+    body.push_str(severity)
+    body.push_byte(0u8)
+    body.push_byte('C')
+    body.push_str(sqlstate)
+    body.push_byte(0u8)
+    body.push_byte('M')
+    body.push_str(message)
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    out.push_byte('E')
+    out.push_u32_be(4u32 + body.len().to_u32())
+    for i in 0u64..body.len() {
+        out.push_byte(body[i])
+    }
+}
+
+/// Builds a raw PostgreSQL wire ErrorResponse ('E') frame for proxy/auth rejections.
+pub fn build_pg_error_frame(severity: str, sqlstate: str, message: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    write_pg_error(mut out, severity, sqlstate, message)
+    out
+}
+
+priv fn write_pg_row_description(mut out: Vec<u8>, cols: Vec<sql_dialect.SqlColMeta>) {
+    let body: Vec<u8> = []
+    body.push_u16_be(cols.len().to_u16())
+    for c in cols {
+        let label = if c.label.is_empty() { c.name } else { c.label }
+        body.push_str(label)
+        body.push_byte(0u8)
+        body.push_u32_be(0u32) // table OID
+        body.push_u16_be(0u16) // column attr num
+        body.push_u32_be(sql_dialect.SqlColumnType.pg_oid(c.col_type))
+        body.push_u16_be(0xFFFFu16) // type size (-1 variable)
+        body.push_u32_be(0xFFFFFFFFu32) // type modifier (-1)
+        body.push_u16_be(0u16) // format code 0 = text
+    }
+    out.push_byte('T')
+    out.push_u32_be(4u32 + body.len().to_u32())
+    for i in 0u64..body.len() {
+        out.push_byte(body[i])
+    }
+}
+
+priv fn write_pg_data_row(mut out: Vec<u8>, row: Vec<SqlValue>) {
+    let body: Vec<u8> = []
+    body.push_u16_be(row.len().to_u16())
+    for val in row {
+        match val {
+            .Null => {
+                body.push_u32_be(0xFFFFFFFFu32)
+            },
+            .Bool(b) => {
+                body.push_u32_be(1u32)
+                body.push_byte(if b { 't' } else { 'f' })
+            },
+            .Int(n) => {
+                let s = "$n"
+                body.push_u32_be(s.len().to_u32())
+                body.push_str(s)
+            },
+            .Float(f) => {
+                let s = std.text.show(f)
+                body.push_u32_be(s.len().to_u32())
+                body.push_str(s)
+            },
+            .Text(s) => {
+                body.push_u32_be(s.len().to_u32())
+                body.push_str(s)
+            },
+            .Blob(bs) => {
+                let hex = std.enc.hex_str(bs)
+                let s = "\\x$hex"
+                body.push_u32_be(s.len().to_u32())
+                body.push_str(s)
+            },
+            .Array(items) => {
+                let s = format_pg_array_text(items)
+                body.push_u32_be(s.len().to_u32())
+                body.push_str(s)
+            },
+            .Unsupported(t) => {
+                body.push_u32_be(t.len().to_u32())
+                body.push_str(t)
+            },
+        }
+    }
+    out.push_byte('D')
+    out.push_u32_be(4u32 + body.len().to_u32())
+    for i in 0u64..body.len() {
+        out.push_byte(body[i])
+    }
+}
+
+priv fn format_pg_array_text(items: Vec<SqlValue>) -> str {
+    let parts: Vec<str> = []
+    for item in items {
+        match item {
+            .Null => parts.push("NULL"),
+            .Bool(b) => parts.push(if b { "t" } else { "f" }),
+            .Int(n) => parts.push("$n"),
+            .Float(f) => parts.push(std.text.show(f)),
+            .Text(s) => {
+                let esc = s.replace("\\", "\\\\").replace("\"", "\\\"")
+                parts.push("\"$esc\"")
+            },
+            .Array(sub) => parts.push(format_pg_array_text(sub)),
+            .Blob(bs) => parts.push("\"\\\\x${std.enc.hex_str(bs)}\""),
+            .Unsupported(t) => parts.push(t.clone()),
+        }
+    }
+    let inner = std.text.join(parts, ",")
+    "{$inner}"
+}
+
+priv fn read_u16_be(buf: Vec<u8>, off: u64) -> u16
+    requires off + 2u64 <= buf.len()
+{
+    ((buf[off].to_u16()) << 8u16) | (buf[off + 1u64].to_u16())
+}
+
+priv fn read_u32_be(buf: Vec<u8>, off: u64) -> u32
+    requires off + 4u64 <= buf.len()
+{
+    ((buf[off].to_u32()) << 24u32)
+        | ((buf[off + 1u64].to_u32()) << 16u32)
+        | ((buf[off + 2u64].to_u32()) << 8u32)
+        | (buf[off + 3u64].to_u32())
+}
+
+priv fn read_i32_be(buf: Vec<u8>, off: u64) -> i32
+    requires off + 4u64 <= buf.len()
+{
+    let u = read_u32_be(buf, off)
+    if u >= 0x80000000u32 {
+        (u.to_i64() - 0x100000000i64).to_i32()
+    } else {
+        u.to_i32()
+    }
+}
+
+priv fn read_i64_be(buf: Vec<u8>, off: u64) -> i64
+    requires off + 8u64 <= buf.len()
+{
+    let hi = read_u32_be(buf, off).to_u64()
+    let lo = read_u32_be(buf, off + 4u64).to_u64()
+    let combined = (hi << 32u64) | lo
+    combined.to_i64()
+}
+
+priv fn copy_slice(buf: Vec<u8>, start: u64, end: u64) -> Vec<u8>
+    requires start <= end && end <= buf.len()
+    ensures { r => r.len() == end - start }
+{
+    let out: Vec<u8> = []
+    for i in start..end {
+        out.push(buf[i])
+    }
+    out
+}
+
+priv fn read_cstr(buf: Vec<u8>, start: u64) -> (str, u64) {
+    let n = buf.len()
+    let i = start
+    while i < n && buf[i] != 0u8 {
+        i += 1u64
+    }
+    let slice = copy_slice(buf, start, i)
+    let next_pos = if i < n { i + 1u64 } else { n }
+    (std.text.from_utf8_lossy(slice), next_pos)
+}
+
+priv fn parse_cstr_pairs(buf: Vec<u8>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let pos: u64 = 0u64
+    while pos < buf.len() && buf[pos] != 0u8 {
+        let (k, p1) = read_cstr(buf, pos)
+        if k.is_empty() || p1 >= buf.len() {
+            break
+        }
+        let (v, p2) = read_cstr(buf, p1)
+        out.insert(k, v)
+        pos = p2
+    }
+    out
+}
+
+// ── SQL text helpers ───────────────────────────────────────────────────────
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let n = s.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Returns the first SQL word outside leading whitespace.
+pub fn first_sql_word(s: str) -> str {
+    nth_word(s, 0u64)
+}
+
+priv fn nth_word(s: str, target_idx: u64) -> str {
+    let n = s.len()
+    let i: u64 = 0u64
+    let cur: u64 = 0u64
+    while i < n {
+        while i < n && (is_space_byte(s.byte(i)) || s.byte(i) == ';' || s.byte(i) == '(') { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_space_byte(s.byte(i)) && s.byte(i) != ';' && s.byte(i) != '(' && s.byte(i) != ')' && s.byte(i) != ',' { i += 1u64 }
+        if cur == target_idx { return s[start..i] }
+        cur += 1u64
+    }
+    ""
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+pub fn is_sql_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_'
+}
+
+pub fn is_sql_ident_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn try_read_dollar_tag(s: str, pos: u64) -> Option<str> {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != '$' {
+        return .None
+    }
+    let j = pos + 1u64
+    if j < n && s.byte(j) == '$' {
+        return .Some("$$$$")
+    }
+    if j >= n || !is_sql_ident_start(s.byte(j)) {
+        return .None
+    }
+    while j < n && is_sql_ident_char(s.byte(j)) {
+        j += 1u64
+    }
+    if j < n && s.byte(j) == '$' {
+        return .Some(s[pos..(j + 1u64)].clone())
+    }
+    .None
+}
+
+/// Splits a multi-statement SQL script on top-level semicolons respecting quotes, dollar-quotes, and comments.
+pub fn split_sql_statements(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = script.len()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    let in_sq = false
+    let in_dq = false
+    let in_bt = false
+    let in_line_comment = false
+    let in_block_comment = false
+    let dollar_tag = ""
+
+    while i < n {
+        let b = script.byte(i)
+        let next_b = if i + 1u64 < n { script.byte(i + 1u64) } else { 0u8 }
+
+        if in_line_comment {
+            if b == '\n' {
+                in_line_comment = false
+            }
+            i += 1u64
+            continue
+        }
+        if in_block_comment {
+            if b == '*' && next_b == '/' {
+                in_block_comment = false
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if !dollar_tag.is_empty() {
+            if b == '$' && script[i..n].starts_with(dollar_tag) {
+                i += dollar_tag.len()
+                dollar_tag = ""
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if in_sq {
+            if b == '\'' {
+                if next_b == '\'' {
+                    i += 2u64
+                } else {
+                    in_sq = false
+                    i += 1u64
+                }
+            } else if b == '\\' && i + 1u64 < n {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if in_dq {
+            if b == '"' {
+                if next_b == '"' {
+                    i += 2u64
+                } else {
+                    in_dq = false
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if in_bt {
+            if b == '`' {
+                in_bt = false
+            }
+            i += 1u64
+            continue
+        }
+
+        if b == '-' && next_b == '-' {
+            in_line_comment = true
+            i += 2u64
+            continue
+        }
+        if b == '/' && next_b == '*' {
+            in_block_comment = true
+            i += 2u64
+            continue
+        }
+        if b == '\'' {
+            in_sq = true
+            i += 1u64
+            continue
+        }
+        if b == '"' {
+            in_dq = true
+            i += 1u64
+            continue
+        }
+        if b == '`' {
+            in_bt = true
+            i += 1u64
+            continue
+        }
+        if b == '$' {
+            if try_read_dollar_tag(script, i) is .Some(tag) {
+                dollar_tag = tag
+                i += dollar_tag.len()
+                continue
+            }
+        }
+        if b == ';' {
+            let stmt = script[start..i].trim()
+            if !stmt.is_empty() {
+                out.push(stmt)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let tail = script[start..n].trim()
+        if !tail.is_empty() {
+            out.push(tail)
+        }
+    }
+    out
+}
