@@ -705,7 +705,7 @@ pub fn batch_to_record_batch(
         arrs.push(column_to_arrow_array(batch.columns[c])?)
     }
     try {
-        arrow.RecordBatch.with_row_count(aschema.clone(), move arrs, batch.row_count)?
+        arrow.RecordBatch.new(aschema.clone(), move arrs, .Some(batch.row_count))?
     } catch {
         e => fail .Internal { message: std.text.show(e) }
     }
@@ -746,11 +746,11 @@ pub fn encode_arrow_batches(
 ) -> Vec<u8> fails { Error } {
     let comp = codec_from_name(codec_name)
     let opts = arrow.IpcWriteOptions {
-        alignment: 8u64
+        alignment: .Align8
         compression: comp
     }
     let bytes = try {
-        arrow.write_stream_with(aschema, batches, opts)?
+        arrow.write_stream(aschema, batches, opts)?
     } catch {
         e => fail .Internal { message: std.text.show(e) }
     }
@@ -1113,7 +1113,7 @@ priv fn write_ext_schema_message(
     let fb_bytes = fb.finish(root)
     let empty_body = fb_bytes[0u64..0u64]
     let _ = try {
-        arrow.write_encapsulated_message(mut out, fb_bytes, empty_body, 8u64)?
+        arrow.write_encapsulated_message(mut out, fb_bytes, empty_body, .Align8)?
     } catch {
         e => fail .Internal { message: std.text.show(e) }
     }
@@ -1427,7 +1427,7 @@ priv fn normalize_inbound_ext_stream(src: [u8]) -> Option<Vec<u8>> fails { Error
 
     let out = std.bytes.Bytes.with_capacity(src.len() + 128u64)
     let wopts = arrow.IpcWriteOptions {
-        alignment: 8u64
+        alignment: .Align8
         compression: if has_comp { arrow.IpcCompression.Zstd } else { arrow.IpcCompression.None }
     }
     let _ = try {
@@ -2577,7 +2577,7 @@ pub fn batch_to_record_batch_typed(
         arrs.push(column_to_arrow_array_typed(batch.columns[c], aschema.fields[c])?)
     }
     try {
-        arrow.RecordBatch.with_row_count(aschema.clone(), move arrs, batch.row_count)?
+        arrow.RecordBatch.new(aschema.clone(), move arrs, .Some(batch.row_count))?
     } catch {
         e => fail .Internal { message: std.text.show(e) }
     }
