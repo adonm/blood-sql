@@ -1,5 +1,5 @@
 # Public library packages.
-public_packages = ["chargewire", "pg_server", "pg_wire", "quack_wire", "sqlparser"]
+public_packages = ["chargewire", "pg_server", "pg_wire", "quack_wire", "sql_dialect", "sqlparser"]
 
 [rules]
 new-access = "warn"

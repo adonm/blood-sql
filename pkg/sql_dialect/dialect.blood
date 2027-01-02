@@ -344,27 +344,6 @@ pub fn SqlColMeta.simple(name: str, col_type: SqlColumnType) -> SqlColMeta {
 }
 
 
-/// Extracts the primary table name from SELECT ... FROM tbl / INSERT INTO tbl / UPDATE tbl / DELETE FROM tbl.
-priv fn extract_primary_table_name(sql: str) -> str {
-    let tokens = tokenize_words_top_level(sql)
-    let n = tokens.len()
-    for i in 0u64..n {
-        let up = ascii_upper(tokens[i])
-        if (up == "FROM" || up == "INTO" || up == "UPDATE") && i + 1u64 < n {
-            let cand = unquote_ident(tokens[i + 1u64])
-            if cand != "(" && !cand.is_empty() {
-                // Strip schema prefix `public.tbl` -> `tbl`
-                let dot = cand.find(".") catch { std.NotFound { .. } => cand.len() }
-                if dot < cand.len() {
-                    return unquote_ident(cand[(dot + 1u64)..cand.len()])
-                }
-                return cand
-            }
-        }
-    }
-    ""
-}
-
 priv fn tokenize_words_top_level(sql: str) -> Vec<str> {
     let out: Vec<str> = []
     let n = sql.len()
@@ -430,15 +409,6 @@ priv fn tokenize_words_top_level(sql: str) -> Vec<str> {
     out
 }
 
-priv fn has_top_level_keyword(sql: str, kw: str) -> bool {
-    let target = ascii_upper(kw)
-    for tok in tokenize_words_top_level(sql) {
-        if ascii_upper(tok) == target {
-            return true
-        }
-    }
-    false
-}
 
 /// Parses and translates a PostgreSQL/MySQL `CREATE TABLE` DDL statement into SQLite DDL
 /// while recording exact column metadata in `tables`.
@@ -698,39 +668,6 @@ priv fn strip_keyword_pair(s: str, kw1: str, kw2: str) -> str {
     "$before $after"
 }
 
-priv fn record_drop_table(sql: str, mut tables: Map<str, Map<str, SqlColMeta>>) {
-    let idx: u64 = 2u64
-    if ascii_upper(nth_word(sql, 2u64)) == "IF"
-        && ascii_upper(nth_word(sql, 3u64)) == "EXISTS" {
-        idx = 4u64
-    }
-    let tbl = ascii_lower(unquote_ident(nth_word(sql, idx)))
-    let _ = tables.remove(tbl)
-}
-
-priv fn record_alter_table(sql: str, mut tables: Map<str, Map<str, SqlColMeta>>) {
-    let tbl = ascii_lower(unquote_ident(nth_word(sql, 2u64)))
-    let action = ascii_upper(nth_word(sql, 3u64))
-    if action == "ADD" {
-        let w4 = ascii_upper(nth_word(sql, 4u64))
-        let col_idx = if w4 == "COLUMN" { 5u64 } else { 4u64 }
-        let col_name = unquote_ident(nth_word(sql, col_idx))
-        let col_type_str = nth_word(sql, col_idx + 1u64)
-        if !tbl.is_empty() && !col_name.is_empty() {
-            let cmap = tables.get_cloned(tbl) ?? Map.new()
-            let meta = SqlColMeta.simple(col_name, SqlColumnType.from_decl(col_type_str))
-            meta.table_name = tbl.clone()
-            cmap.insert(ascii_lower(col_name), meta)
-            tables.insert(tbl, cmap)
-        }
-    }
-}
-
-priv fn translate_truncate(sql: str) -> str {
-    let w1 = ascii_upper(nth_word(sql, 1u64))
-    let tbl = if w1 == "TABLE" { nth_word(sql, 2u64) } else { nth_word(sql, 1u64) }
-    "DELETE FROM $tbl"
-}
 
 /// Translates PostgreSQL and MySQL DML/query constructs into valid SQLite SQL.
 pub fn translate_dml_or_query(sql: str) -> str {
